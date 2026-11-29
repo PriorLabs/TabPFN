@@ -4,13 +4,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import dataclasses
 import functools
 import os
 import time
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeAlias
 
@@ -22,6 +23,22 @@ from tabpfn.utils import as_tensor_to_read
 
 _STEP_OWNS_INPUT: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "tabpfn_step_owns_input", default=False
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class PipelineInput:
+    """The array a running `PreprocessingPipeline` was given, which no step writes
+    into, and the columns of it that the pipeline reads.
+    """
+
+    X: np.ndarray | torch.Tensor
+    feature_indices: np.ndarray | None
+    """None when the pipeline reads all columns."""
+
+
+_PIPELINE_INPUT: contextvars.ContextVar[PipelineInput | None] = contextvars.ContextVar(
+    "tabpfn_pipeline_input", default=None
 )
 
 
@@ -123,6 +140,26 @@ def step_owns_input() -> bool:
     pipeline holds.
     """
     return _STEP_OWNS_INPUT.get()
+
+
+def pipeline_input() -> PipelineInput | None:
+    """What the running `PreprocessingPipeline` was given, before any step ran.
+
+    None outside a pipeline, for example when a step is called on its own.
+    """
+    return _PIPELINE_INPUT.get()
+
+
+@contextlib.contextmanager
+def _exposing_input(
+    X: np.ndarray | torch.Tensor, feature_indices: np.ndarray | None
+) -> Iterator[None]:
+    """Make `X` and `feature_indices` the `pipeline_input()` while the steps run."""
+    token = _PIPELINE_INPUT.set(PipelineInput(X, feature_indices))
+    try:
+        yield
+    finally:
+        _PIPELINE_INPUT.reset(token)
 
 
 def permute_columns_in_place(X: np.ndarray, order: list[int]) -> np.ndarray:
@@ -745,13 +782,14 @@ class PreprocessingPipeline:
             PreprocessingPipelineResult with transformed data and updated schema.
         """
         self.initial_feature_schema_ = feature_schema
-        X, feature_schema = self._process_steps(
-            X,
-            feature_schema,
-            is_fitting=True,
-            feature_indices=feature_indices,
-            may_keep_input=may_keep_input,
-        )
+        with _exposing_input(X, feature_indices):
+            X, feature_schema = self._process_steps(
+                X,
+                feature_schema,
+                is_fitting=True,
+                feature_indices=feature_indices,
+                may_keep_input=may_keep_input,
+            )
         self.final_feature_schema_ = feature_schema
         return PreprocessingPipelineResult(X=X, feature_schema=feature_schema)
 
@@ -780,13 +818,14 @@ class PreprocessingPipeline:
         )
         assert self.final_feature_schema_ is not None
 
-        X, updated_schema = self._process_steps(
-            X,
-            self.initial_feature_schema_,
-            is_fitting=False,
-            feature_indices=feature_indices,
-            may_keep_input=may_keep_input,
-        )
+        with _exposing_input(X, feature_indices):
+            X, updated_schema = self._process_steps(
+                X,
+                self.initial_feature_schema_,
+                is_fitting=False,
+                feature_indices=feature_indices,
+                may_keep_input=may_keep_input,
+            )
         return PreprocessingPipelineResult(X=X, feature_schema=updated_schema)
 
     def num_added_features(self, n_samples: int, feature_schema: FeatureSchema) -> int:

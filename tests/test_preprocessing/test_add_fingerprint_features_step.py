@@ -11,9 +11,13 @@ import pytest
 import torch
 
 from tabpfn.preprocessing import PreprocessingPipeline
+from tabpfn.preprocessing.configs import EnsembleConfig, PreprocessorConfig
 from tabpfn.preprocessing.datamodel import Feature, FeatureModality, FeatureSchema
+from tabpfn.preprocessing.pipeline_factory import create_preprocessing_pipeline
+from tabpfn.preprocessing.pipeline_interface import PreprocessingStep
 from tabpfn.preprocessing.steps import (
     AddFingerprintFeaturesStep,
+    AddSVDFeaturesStep,
     add_fingerprint_features_step as fingerprint_step,
 )
 
@@ -239,3 +243,148 @@ def test__transform__float16_collisions__resolved(
     _, fingerprints, _ = step._transform(data, is_test=False)
 
     assert len(np.unique(fingerprints)) == 40
+
+
+class _Float32LastBitStep(PreprocessingStep):
+    """Rounds every value to float32 and moves it one float32 unit in the last place,
+    as a float32 step on another processor's BLAS kernel can come out.
+    """
+
+    def _fit(self, X: np.ndarray, feature_schema: FeatureSchema) -> FeatureSchema:
+        del X
+        return feature_schema
+
+    def _transform(
+        self, X: np.ndarray, *, is_test: bool = False
+    ) -> tuple[np.ndarray, None, None]:
+        del is_test
+        moved = np.nextafter(X.astype(np.float32), np.float32(np.inf))
+        return moved.astype(X.dtype), None, None
+
+
+def _fingerprint_pipeline() -> PreprocessingPipeline:
+    return PreprocessingPipeline(steps=[AddFingerprintFeaturesStep()])
+
+
+def test__in_pipeline__last_bit_differences_before__keep_fingerprints() -> None:
+    """The step hashes the rows the pipeline was given, so earlier steps that differ
+    in the last bit, as on another processor, leave the fingerprints alone (#1390).
+    """
+    X = np.random.default_rng(0).standard_normal((60, 4))
+    schema = _get_schema(num_columns=4)
+    moved = PreprocessingPipeline(
+        steps=[_Float32LastBitStep(), AddFingerprintFeaturesStep()]
+    )
+    plain = _fingerprint_pipeline()
+
+    moved_train = moved.fit_transform(X[:50], schema).X
+    plain_train = plain.fit_transform(X[:50], schema).X
+    moved_test = moved.transform(X[50:]).X
+    plain_test = plain.transform(X[50:]).X
+
+    assert not np.array_equal(moved_train[:, :-1], plain_train[:, :-1])
+    np.testing.assert_array_equal(moved_train[:, -1], plain_train[:, -1])
+    np.testing.assert_array_equal(moved_test[:, -1], plain_test[:, -1])
+
+
+def test__in_pipeline__svd_features_off_in_low_bits__keep_fingerprints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SVD features come from BLAS, whose kernels can differ in the low bits. Such a
+    difference must not reach the fingerprints (#1390).
+    """
+    config = EnsembleConfig(
+        preprocess_config=PreprocessorConfig(
+            "quantile_uni_coarse",
+            categorical_name="numeric",
+            global_transformer_name="svd",
+        ),
+        add_fingerprint_feature=True,
+        polynomial_features="no",
+        feature_shift_count=0,
+        feature_shift_decoder=None,
+        outlier_removal_std=None,
+        _model_index=0,
+        estimator_id=0,
+        passthrough_inf=False,
+    )
+    X = np.random.default_rng(0).standard_normal((200, 6))
+    schema = _get_schema(num_columns=6)
+
+    def fingerprints() -> tuple[np.ndarray, np.ndarray]:
+        pipeline = create_preprocessing_pipeline(config, random_state=0)
+        result = pipeline.fit_transform(X[:150], schema)
+        column = [
+            i
+            for i, feature in enumerate(result.feature_schema.features)
+            if feature.name.startswith("fingerprint")
+        ]
+        test = pipeline.transform(X[150:]).X
+        return np.asarray(result.X)[:, column], np.asarray(test)[:, column]
+
+    expected_train, expected_test = fingerprints()
+    svd_transform = AddSVDFeaturesStep._transform
+
+    def svd_off_in_low_bits(
+        self: AddSVDFeaturesStep, X: np.ndarray, *, is_test: bool = False
+    ) -> tuple[np.ndarray, np.ndarray | None, FeatureModality | None]:
+        X, svd_features, modality = svd_transform(self, X, is_test=is_test)
+        assert svd_features is not None
+        return X, svd_features * (1 + 1e-12), modality
+
+    monkeypatch.setattr(AddSVDFeaturesStep, "_transform", svd_off_in_low_bits)
+    actual_train, actual_test = fingerprints()
+
+    np.testing.assert_array_equal(actual_train, expected_train)
+    np.testing.assert_array_equal(actual_test, expected_test)
+
+
+@pytest.mark.parametrize("as_tensor", [False, True])
+def test__in_pipeline__with_feature_indices__hashes_those_columns(
+    as_tensor: bool,
+) -> None:
+    """A pipeline that reads some columns of its input fingerprints them as if it had
+    been given only those columns.
+    """
+    data = np.random.default_rng(0).standard_normal((30, 5))
+    X = torch.from_numpy(data) if as_tensor else data
+    columns = np.array([4, 0, 2])
+    schema = _get_schema(num_columns=3)
+
+    gathered, sliced = _fingerprint_pipeline(), _fingerprint_pipeline()
+    gathered_train = gathered.fit_transform(X[:20], schema, feature_indices=columns).X
+    sliced_train = sliced.fit_transform(X[:20, columns], schema).X
+
+    np.testing.assert_array_equal(np.asarray(gathered_train), np.asarray(sliced_train))
+    np.testing.assert_array_equal(
+        np.asarray(gathered.transform(X[20:], feature_indices=columns).X),
+        np.asarray(sliced.transform(X[20:, columns]).X),
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, np.int32])
+def test__in_pipeline__same_values_in_another_dtype__same_fingerprints(
+    dtype: type,
+) -> None:
+    """Fit on float64 and predict on float32, say: a test row equal to a train row
+    keeps its fingerprint, as it did when the step hashed the float64 working copy.
+    """
+    X = np.random.default_rng(0).integers(-50, 50, size=(30, 3)).astype(np.float64)
+    schema = _get_schema(num_columns=3)
+    pipeline = _fingerprint_pipeline()
+    pipeline.fit_transform(X, schema)
+
+    np.testing.assert_array_equal(
+        pipeline.transform(X.astype(dtype)).X[:, -1], pipeline.transform(X).X[:, -1]
+    )
+
+
+def test__in_pipeline__tiny_values__keep_distinct_fingerprints() -> None:
+    """The given rows are hashed unrounded, so features of order 1e-14 are not
+    merged by the rounding to 12 decimal places.
+    """
+    X = np.random.default_rng(0).standard_normal((20, 2)) * 1e-14
+    pipeline = _fingerprint_pipeline()
+    pipeline.fit_transform(X, _get_schema(num_columns=2))
+
+    assert len(np.unique(pipeline.transform(X).X[:, -1])) == len(X)
