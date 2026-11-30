@@ -14,6 +14,7 @@ from tabpfn.architectures.shared.attention_backends import (
     register_attention_backend,
 )
 from tabpfn.architectures.shared.attention_gqa_check import gqa_is_supported
+from tabpfn.architectures.shared.fa3_backend import FA3_BACKEND
 from tabpfn.architectures.shared.fa4_backend import FA4_BACKEND
 from tabpfn.architectures.shared.mlx_backend import MLX_BACKEND
 from tabpfn.architectures.shared.torch_mps_backend import TORCH_MPS_BACKEND
@@ -22,14 +23,14 @@ if TYPE_CHECKING:
     from tabpfn.architectures.kv_cache import QuantizedKVCacheEntry
     from tabpfn.architectures.shared.attention_backends import AttentionBackend
 
+# Listed in consult order: the first one that prefers a call takes it. FA3
+# comes before FA4 so a Hopper host with FA3 installed keeps FA3 on the calls it
+# prefers; FA4 takes the rest.
+_IN_TREE_BACKENDS = (FA3_BACKEND, FA4_BACKEND, TORCH_MPS_BACKEND, MLX_BACKEND)
+
 register_attention_backend(
-    # Listed in consult order: the first one that prefers a call takes it.
     # Backends whose dependency is missing are left out entirely.
-    *(
-        backend
-        for backend in (FA4_BACKEND, TORCH_MPS_BACKEND, MLX_BACKEND)
-        if backend.is_available()
-    )
+    *(backend for backend in _IN_TREE_BACKENDS if backend.is_available())
 )
 
 

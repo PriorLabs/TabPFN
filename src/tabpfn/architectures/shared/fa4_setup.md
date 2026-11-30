@@ -2,10 +2,12 @@
 
 TabPFN v3 can dispatch attention to FlashAttention-4 instead of PyTorch's
 SDPA. FA4 is the CuTeDSL rewrite of FlashAttention and ships kernels for
-Hopper (sm_90) and Blackwell (sm_100), so one backend covers the GPUs FA3
-served and the ones it could not. On Hopper, FA4 replaces the FA3 backend: measured on H100 it
-matches or beats FA3 at every sequence length and, unlike FA3, has no
-short-sequence penalty against SDPA (see [measured speedups](#measured-speedups)).
+Hopper (sm_90) and Blackwell (sm_100). It sits alongside the FA3 backend
+([fa3_setup.md](fa3_setup.md)), which is unchanged: FA3 is consulted first, so
+on a Hopper host with FA3 installed it keeps the calls it prefers (10k rows and
+up) and FA4 takes the ones it declines. Without FA3, FA4 serves Hopper on its
+own; unlike FA3 it has no short-sequence penalty against SDPA (see
+[measured speedups](#measured-speedups)).
 
 ## When FA4 is used
 
@@ -78,8 +80,8 @@ SDPA). Full data and method in
 | 100k | 1.25 | 1.19 | 1.17 |
 | 300k | 1.30 | 1.27 | – |
 
-FA4 also matched or beat the FA3 backend it replaces at every point from 10k
-up (by 4–10%), and tied below.
+FA4 also matched or beat the FA3 backend at every point from 10k up (by
+4–10%), and tied below.
 
 **GB200 (sm_100)**, same software:
 
@@ -101,7 +103,7 @@ no sequence-length gate.
 **Cached prediction, few test rows** (H100, `fit_mode="fit_with_cache"`,
 `predict_proba` on n_test rows, n_estimators=1, median of 7):
 
-| n_train | n_test | SDPA | FA4 | FA3 (removed backend) |
+| n_train | n_test | SDPA | FA4 | FA3 |
 |---:|---:|---:|---:|---:|
 | 100k | 16 | 36.7 ms | 28.4 ms | 23.1 ms |
 | 100k | 256 | 38.8 ms | 27.1 ms | 23.0 ms |
@@ -125,9 +127,8 @@ is `_FA4_BF16_SLOW_COMPUTE_CAPABILITY_MAJOR` in `fa4_backend.py`.
 
 ## Differences from FA3
 
-FA4 replaces the FA3 (`flash_attn_interface`) backend TabPFN shipped for
-Hopper. Things in `fa4_backend.py` that exist because FA4 4.0.0b30 differs
-from it:
+Things in `fa4_backend.py` that exist because FA4 4.0.0b30 differs from the
+FA3 (`flash_attn_interface`) backend:
 
 - `flash_attn.cute.flash_attn_func` returns `(out, lse)` unconditionally.
 - Split-KV is not implemented on sm_90. On sm_100, where it exists,
@@ -142,7 +143,7 @@ from it:
 
 ## Numerical equivalence
 
-`tests/test_architectures/test_attention_backends.py` carries
+`tests/test_architectures/test_fa4_backend.py` carries
 `@pytest.mark.hopper` / `@pytest.mark.blackwell` tests asserting FA4 matches
 SDPA within `atol=rtol=5e-3` on fp16/bf16 over v3's attention shapes, plus a
 100k-key cross-attention and a `batch=70_000` chunking case. They skip
