@@ -22,10 +22,8 @@ from tabpfn.preprocessing.pipeline_interface import (
 _CONSTANT = 2**64 - 1  # Use this to efficiently compute modulo 2**64
 _MAX_COLLISION_RETRIES = 100
 
-# Round to 12 decimal places before hashing to absorb floating-point
-# noise (~1e-16) that prior preprocessing steps may introduce between
-# batch and single-sample transforms. This applies to a step called on its own,
-# as the GPU pipeline does; in a pipeline the step hashes `_given_rows` instead.
+# Decimal places `_rows_and_rounded` rounds to before hashing when the step runs
+# outside a `PreprocessingPipeline`.
 _HASH_ROUND_DECIMALS = 12
 
 _HASH_BLOCK_BYTES = 1 << 26
@@ -54,13 +52,11 @@ def _rows_and_rounded(
 
 
 def _given_rows(given: PipelineInput) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """The rows a pipeline was given, on the host as float64, each paired with
-    itself as the values to hash.
+    """`given`'s selected columns on the host as unrounded float64, one block of rows
+    at a time, each row paired with itself for hashing.
 
-    float64 holds every float32, float16 and integer below 2**53 exactly, so equal
-    values hash alike whatever the caller's dtype. They are not rounded: no step has
-    touched them, so there is no noise to absorb, and rounding to 12 decimal places
-    would merge values below 5e-13. The host holds one block of rows at a time.
+    Casting to float64 represents equal float32, float16, and integer values below
+    2**53 identically regardless of input dtype.
     """
     X, columns = given.X, given.feature_indices
     width = X.shape[1] if columns is None else len(columns)
@@ -92,10 +88,9 @@ class AddFingerprintFeaturesStep(PreprocessingStep):
     identical rows. We use hashing to make sure the result does not depend on the order
     of the rows.
 
-    In a `PreprocessingPipeline`, it hashes the rows the pipeline was given rather than
-    the values earlier steps computed from them. Those values can differ in their last
-    bits between processors and BLAS libraries, and a different last bit gives a row a
-    different hash.
+    In a `PreprocessingPipeline`, it hashes the selected columns of `pipeline_input()`
+    as unrounded float64. Called outside a pipeline, it rounds `X` to
+    `_HASH_ROUND_DECIMALS` decimal places before hashing.
 
     The fingerprint column is returned via `added_columns` in the result, and the
     pipeline handles concatenation. The step does NOT modify the input array.
