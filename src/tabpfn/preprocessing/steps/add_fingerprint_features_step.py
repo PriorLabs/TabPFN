@@ -20,9 +20,11 @@ from tabpfn.preprocessing.pipeline_interface import (
 _CONSTANT = 2**64 - 1  # Use this to efficiently compute modulo 2**64
 _MAX_COLLISION_RETRIES = 100
 
-# Round to 12 decimal places before hashing to absorb floating-point
-# noise (~1e-16) that prior preprocessing steps may introduce between
-# batch and single-sample transforms.
+# Round to 12 decimal places before hashing to absorb floating-point noise (~1e-16) that
+# prior preprocessing steps may introduce between batch and single-sample transforms.
+# Note that this is usually absorbs float64 noise but often not float32 noise, which can
+# cause predictions to differ between hardware configurations when the preprocessing
+# runs in float32.
 _HASH_ROUND_DECIMALS = 12
 
 _HASH_BLOCK_BYTES = 1 << 26
