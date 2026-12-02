@@ -694,8 +694,13 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                     due to PyTorch's non-deterministic operations and general numerical
                     instability. To get the most reproducible results across hardware,
                     we recommend using a higher precision as well (at the cost of a
-                    much higher inference time). Likewise, for scikit-learn, consider
-                    passing `USE_SKLEARN_16_DECIMAL_PRECISION=True` as kwarg.
+                    much higher inference time). On older checkpoints (up to TabPFN-3)
+                    where `FINGERPRINT_FEATURE=True`, last-bit BLAS differences across
+                    CPUs also change preprocessed row hashes and can shift probabilities
+                    by a few percent; for cross-CPU reference tests, pass
+                    `inference_config={"FINGERPRINT_FEATURE": False}` with
+                    `inference_precision=torch.float32`. Likewise, for scikit-learn,
+                    consider passing `USE_SKLEARN_16_DECIMAL_PRECISION=True` as kwarg.
 
             n_jobs:
                 Deprecated, use `n_preprocessing_jobs` instead.
