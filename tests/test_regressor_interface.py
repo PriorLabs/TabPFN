@@ -40,6 +40,7 @@ from tabpfn.base import (
     resolved_average_before_softmax,
 )
 from tabpfn.constants import ModelVersion
+from tabpfn.errors import TabPFNValidationError
 from tabpfn.inference import InferenceEngineBatchedNoPreprocessing
 from tabpfn.inference_config import InferenceConfig
 from tabpfn.inference_tuning import (
@@ -52,6 +53,7 @@ from tabpfn.inference_tuning import (
 )
 from tabpfn.model_loading import ModelSource, prepend_cache_path
 from tabpfn.preprocessing import PreprocessorConfig
+from tabpfn.preprocessing.clean import overwrite_fit_input
 from tabpfn.settings import settings
 from tabpfn.utils import infer_devices
 from tabpfn.validation import ensure_compatible_predict_input_sklearn
@@ -3482,10 +3484,49 @@ def test__fit__2d_target_with_an_invalid_column__keeps_the_earlier_fit(
     Y_bad = Y.copy()
     Y_bad[0, 1] = bad_value
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(TabPFNValidationError, match=message):
         reg.fit(X, Y_bad)
 
     np.testing.assert_array_equal(reg.predict(X[30:]), before)
+
+
+def test__fit__rejected_1d_refit_after_2d_target__keeps_the_earlier_fit(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+    reg.fit(X[:30], Y[:30])
+    before = reg.predict(X[30:])
+    y_bad = Y[:30, 0].copy()
+    y_bad[0] = np.nan
+
+    with pytest.raises(ValueError, match="NaN"):
+        reg.fit(X[:30], y_bad)
+
+    np.testing.assert_array_equal(reg.predict(X[30:]), before)
+
+
+def test__fit__2d_target_inside_overwrite_fit_input__fits_every_target() -> None:
+    """Every target is fitted on the caller's `X`, so no target's fit may write into
+    it, even when the caller lets `fit` overwrite its input.
+    """
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(80, 4)).astype(np.float32)
+    X[:, 3] = rng.choice([10.0, 20.0, 35.0], size=80)
+    Y = np.stack([X[:, 0] + X[:, 3], 1000 * X[:, 1]], axis=1)
+    X_test = X[:10].copy()
+    params = {
+        "n_estimators": 1,
+        "device": "cpu",
+        "random_state": 0,
+        "categorical_features_indices": [3],
+    }
+    expected = TabPFNRegressor(**params).fit(X.copy(), Y).predict(X_test)
+
+    with overwrite_fit_input():
+        reg = TabPFNRegressor(**params).fit(X, Y)
+
+    np.testing.assert_allclose(reg.predict(X_test), expected, rtol=1e-6)
 
 
 def test__fit__2d_target_failing_in_a_later_target__leaves_no_partial_fit(

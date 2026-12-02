@@ -105,6 +105,7 @@ from tabpfn.preprocessing import (
     SampleSubsamplingMethod,
     generate_regression_ensemble_configs,
 )
+from tabpfn.preprocessing.clean import overwrite_fit_input
 from tabpfn.preprocessing.datamodel import Feature, FeatureModality, FeatureSchema
 from tabpfn.preprocessing.datetimes import DateTransformer
 from tabpfn.preprocessing.ensemble import (
@@ -1704,8 +1705,8 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 y,
                 sample_weight=sample_weight,
                 label_reliability=label_reliability,
+                additional_model_input=additional_model_input,
             )
-        self._set_single_target()
 
         # Validate eval_metric here instead of in __init__ as per sklearn convention
         self.eval_metric_ = _validate_eval_metric(self.eval_metric)
@@ -1766,6 +1767,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 )
             )
             # No need to create an inference engine for a constant prediction
+            self._set_single_target()
             return self
 
         transforms = self.inference_config_.REGRESSION_Y_PREPROCESS_TRANSFORMS
@@ -1799,6 +1801,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         )
         self._compute_downsample_correction(y_raw=y_raw)
 
+        self._set_single_target()
         return self
 
     def _fit_multi_target(
@@ -1808,6 +1811,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         *,
         sample_weight: npt.ArrayLike | None,
         label_reliability: npt.ArrayLike | None,
+        additional_model_input: Any,
     ) -> Self:
         """Fit one regressor per target column, all sharing one set of weights.
 
@@ -1817,8 +1821,11 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         reference, along with its copies on each device.
         """
         # The per-target fits check `X`; check all of `y` before loading the model.
-        y = check_array(y, dtype="numeric", ensure_all_finite=True, input_name="y")
-        check_consistent_length(X, y)
+        try:
+            y = check_array(y, dtype="numeric", ensure_all_finite=True, input_name="y")
+            check_consistent_length(X, y)
+        except ValueError as e:
+            raise TabPFNValidationError(str(e)) from e
         # Load the model into a fresh regressor and change this one only once every
         # target has fitted, so that a failed fit leaves any earlier fit usable.
         params = self.get_params(deep=False)
@@ -1835,17 +1842,21 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         ]
         model_caches = [_PerDeviceModelCache(model) for model in loaded.models_]
         target_estimators = []
-        for y_k in y.T:
-            estimator = type(self)(**params)
-            estimator._model_caches = model_caches
-            target_estimators.append(
-                estimator.fit(
-                    X,
-                    y_k,
-                    sample_weight=sample_weight,
-                    label_reliability=label_reliability,
+        # Every target is fitted on the same `X`, so no fit may write into it, even
+        # inside the caller's `overwrite_fit_input()`.
+        with overwrite_fit_input(enabled=False):
+            for y_k in y.T:
+                estimator = type(self)(**params)
+                estimator._model_caches = model_caches
+                target_estimators.append(
+                    estimator.fit(
+                        X,
+                        y_k,
+                        sample_weight=sample_weight,
+                        label_reliability=label_reliability,
+                        additional_model_input=additional_model_input,
+                    )
                 )
-            )
         # Only the model and the per-target regressors live on this regressor, so
         # nothing an earlier single-target fit set may stay behind.
         for name in [n for n in vars(self) if n.endswith("_") and n[0] != "_"]:
@@ -1859,7 +1870,11 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         return self
 
     def _set_single_target(self) -> None:
-        """Leave the state of an earlier fit on several targets."""
+        """Leave the state of an earlier fit on several targets.
+
+        `fit` calls this only once it has succeeded, so that a rejected refit on
+        one target leaves an earlier fit on several targets usable.
+        """
         self.target_estimators_ = None
         self.n_outputs_ = 1
 
