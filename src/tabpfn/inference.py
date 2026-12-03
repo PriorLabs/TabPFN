@@ -1823,7 +1823,7 @@ def _concat_test_chunks(
     """Reassemble the outputs of a forward that was run in test-row chunks."""
     if not isinstance(outputs[0], dict):
         return torch.cat(outputs)  # type: ignore[arg-type]
-    concat_keys = {"standard", "test_embeddings"}
+    concat_keys = {"standard", "test_embeddings", "attention_readout"}
     shared_keys = {"train_embeddings"}
     unexpected = outputs[0].keys() - concat_keys - shared_keys
     if unexpected:
@@ -2110,6 +2110,10 @@ class _PerDeviceModelCache:
             return deepcopy(existing_model).to(device)
 
         self._models = {device: get_on_device(device) for device in devices}
+
+    def models(self) -> list[Architecture]:
+        """Return the copies of the model, one per device."""
+        return list(self._models.values())
 
     def get_any(self) -> Architecture:
         """Return the model on any of its devices, for reading its attributes."""

@@ -54,6 +54,7 @@ from tabpfn.base import (
     determine_precision,
     estimator_to_device,
     expand_dates_and_text,
+    get_attention_readout,
     get_embeddings,
     initialize_model_variables_helper,
     reject_categoricals_for_differentiable_input,
@@ -151,6 +152,7 @@ if TYPE_CHECKING:
     from tabpfn.architectures.interface import (
         Architecture,
         ArchitectureConfig,
+        AttentionReadout,
         PerformanceOptions,
     )
     from tabpfn.constants import MemorySavingMode, XType, YType
@@ -2893,6 +2895,40 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 The computed embeddings for each fitted estimator.
         """
         return get_embeddings(self, X, data_source)
+
+    def get_attention_readout(
+        self,
+        X: XType,
+        layer: AttentionReadout = "last_icl",
+        *,
+        average_over_estimators: bool = True,
+    ) -> np.ndarray:
+        """Get the attention each test row in ``X`` pays to the training rows.
+
+        Supported for TabPFN v3 and v3.5 checkpoints. See
+        :func:`tabpfn.base.get_attention_readout`.
+
+        Args:
+            X : XType
+                The test rows.
+            layer : {"last_icl"}, default="last_icl"
+                The regressor's output head is a linear layer, not an attention,
+                so the readout comes from the last in-context-learning attention
+                layer. Its output still passes through an MLP and the output head:
+                the weights show which training rows a test row attended to, not
+                how much each one moves the prediction.
+            average_over_estimators : bool, default=True
+                Average over the ensemble members, or keep one matrix per member.
+
+        Returns:
+            np.ndarray
+                Shape ``(n_test, n_train)``, or ``(n_estimators, n_test, n_train)``
+                when ``average_over_estimators`` is False. Columns follow the rows
+                passed to ``fit``; each member's weights sum to 1 per test row.
+        """
+        return get_attention_readout(
+            self, X, layer, average_over_estimators=average_over_estimators
+        )
 
     def save_fit_state(self, path: Path | str) -> None:
         """Save a fitted regressor, light wrapper around save_fitted_tabpfn_model."""
