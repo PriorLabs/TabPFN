@@ -13,6 +13,12 @@ from numpy.random import default_rng
 
 from tabpfn import TabPFNClassifier, TabPFNRegressor
 from tabpfn.errors import TabPFNValidationError
+from tests.test_fit_from_preprocessed import (
+    ModelType,
+    _batch,
+    _dataset,
+    _forward_on_batch,
+)
 
 _NOT_GIVEN = object()
 
@@ -83,6 +89,26 @@ def test__softmax_scaling_max_keys__reaches_every_forward(
     )
     assert calls
     assert all(call is _NOT_GIVEN for call in calls)
+
+
+@pytest.mark.parametrize("model_type", ["classifier", "regressor"])
+def test__softmax_scaling_max_keys__reaches_the_fit_from_preprocessed_forward(
+    monkeypatch: pytest.MonkeyPatch, model_type: ModelType
+) -> None:
+    estimator_cls = TabPFNClassifier if model_type == "classifier" else TabPFNRegressor
+    calls = _record_max_keys(monkeypatch, estimator_cls)
+    estimator = estimator_cls(
+        n_estimators=2,
+        device="cpu",
+        fit_mode="batched",
+        inference_config={"SOFTMAX_SCALING_MAX_KEYS": 7},
+    )
+    X, y = _dataset(model_type, seed=0, n_features=4, y_scale=1.0)
+
+    _forward_on_batch(estimator, _batch(estimator, X, y, model_type))
+
+    assert calls
+    assert all(call == 7 for call in calls)
 
 
 @pytest.mark.parametrize("estimator_cls", [TabPFNClassifier, TabPFNRegressor])
