@@ -446,6 +446,15 @@ class InferenceConfig:
     few rows more strongly. In both, only the relative values matter, a weight of
     m is not m copies of the row, and a weight of 0 does not remove it."""
 
+    SOFTMAX_SCALING_MAX_KEYS: int | None = None
+    """The largest key count the model's learned attention softmax scaling sees.
+
+    Some architectures scale the attention logits by a function of how many keys
+    a query attends to, learned only up to the context sizes seen in training.
+    Setting this caps that count, so on larger tables the scaling stays in its
+    trained range. `None` leaves it uncapped. `fit` raises if this is set and the
+    architecture's forward takes no `softmax_scaling_max_keys`."""
+
     _REGRESSION_DEFAULT_OUTLIER_REMOVAL_STD: float | None = None
     _CLASSIFICATION_DEFAULT_OUTLIER_REMOVAL_STD: float = 12.0
 

@@ -1210,6 +1210,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
             row_weights=row_weights,
             sample_weight_mode=sample_weight_mode,
             additional_model_input=additional_model_input,
+            softmax_scaling_max_keys=self.inference_config_.SOFTMAX_SCALING_MAX_KEYS,
             source_decisions=source_decisions,
         )
 
@@ -1331,6 +1332,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                     or performance_options.enable_torch_compile
                 ),
             ),
+            softmax_scaling_max_keys=self.inference_config_.SOFTMAX_SCALING_MAX_KEYS,
         )
 
         return self
@@ -1605,6 +1607,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
             ),
             y_train=y,
             task_type=self.estimator_type,
+            softmax_scaling_max_keys=self.inference_config_.SOFTMAX_SCALING_MAX_KEYS,
         )
         self._compute_downsample_correction(y_encoded=y.detach().cpu().float().numpy())
 

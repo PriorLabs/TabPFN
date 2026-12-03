@@ -275,7 +275,8 @@ class Architecture(nn.Module, ABC):
 
         An architecture may also take an `additional_input` keyword argument: the
         `additional_model_input` given to `fit`, passed unchanged. It is passed
-        only when given.
+        only when given. Likewise a `softmax_scaling_max_keys` keyword argument
+        receives `InferenceConfig.SOFTMAX_SCALING_MAX_KEYS` when that is set.
 
         Returns:
             If `only_return_standard_out`, then a Tensor of shape

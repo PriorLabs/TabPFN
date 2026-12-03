@@ -1311,6 +1311,26 @@ def validate_additional_model_input(
         )
 
 
+def validate_softmax_scaling_max_keys(
+    models: Sequence[Architecture], max_keys: int | None
+) -> None:
+    """Raise unless every model can take `SOFTMAX_SCALING_MAX_KEYS`."""
+    if max_keys is None:
+        return
+    if max_keys < 1:
+        raise TabPFNValidationError(
+            f"SOFTMAX_SCALING_MAX_KEYS must be at least 1, got {max_keys}."
+        )
+    if any(
+        "softmax_scaling_max_keys" not in signature(m.forward).parameters
+        for m in models
+    ):
+        raise TabPFNValidationError(
+            "This model does not support `SOFTMAX_SCALING_MAX_KEYS`: its "
+            "architecture takes no `softmax_scaling_max_keys`."
+        )
+
+
 GROUPED_PRESET: dict[str, Any] = {
     "APPEND_GROUP_AGGREGATES": True,
     "POOL_GROUP_PREDICTIONS": "mean",
@@ -1414,6 +1434,7 @@ def initialize_model_variables_helper(
     # bake that handful into every checkpoint it writes. The argument still wins,
     # applied where the count is used (see `_initialize_dataset_preprocessing`).
 
+    validate_softmax_scaling_max_keys(models, inference_config.SOFTMAX_SCALING_MAX_KEYS)
     calling_instance.inference_config_ = inference_config
     calling_instance.softmax_temperature_ = inference_config.SOFTMAX_TEMPERATURE
     calling_instance.average_before_softmax_ = inference_config.AVERAGE_BEFORE_SOFTMAX

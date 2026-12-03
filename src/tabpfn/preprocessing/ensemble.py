@@ -110,6 +110,7 @@ class TabPFNEnsemblePreprocessor:
     sample_weight_mode: SampleWeightMode | None = None
     member_row_weights: list[np.ndarray] | None = None
     additional_model_input: Any = None
+    softmax_scaling_max_keys: int | None = None
 
     def __init__(  # noqa: PLR0913
         self,
@@ -132,6 +133,7 @@ class TabPFNEnsemblePreprocessor:
         row_weights: np.ndarray | None = None,
         sample_weight_mode: SampleWeightMode | None = None,
         additional_model_input: Any = None,
+        softmax_scaling_max_keys: int | None = None,
         source_decisions: SourceDecisions | None = None,
     ) -> None:
         """Init.
@@ -181,6 +183,9 @@ class TabPFNEnsemblePreprocessor:
                 with ``row_weights``.
             additional_model_input: Passed unchanged to the model's forward as
                 ``additional_input``, or ``None``.
+            softmax_scaling_max_keys: Passed to the model's forward as
+                ``softmax_scaling_max_keys``, or ``None``. See
+                ``InferenceConfig.SOFTMAX_SCALING_MAX_KEYS``.
             source_decisions: Decisions taken on the fit input before its cast to
                 the dtype of ``X_train``. The members use them instead of their own
                 decisions. They must be for the rows that this preprocessor draws.
@@ -192,6 +197,7 @@ class TabPFNEnsemblePreprocessor:
             )
         self.sample_weight_mode = sample_weight_mode
         self.additional_model_input = additional_model_input
+        self.softmax_scaling_max_keys = softmax_scaling_max_keys
         self.configs = configs
         self.feature_schema = feature_schema
         self.n_preprocessing_jobs = n_preprocessing_jobs

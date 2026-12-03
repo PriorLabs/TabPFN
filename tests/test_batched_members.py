@@ -213,6 +213,7 @@ def test__batched_no_preprocessing__estimator_ids_seed_architecture(
         save_peak_mem=False,
         inference_mode=True,
         performance_options=PerformanceOptions(),
+        softmax_scaling_max_keys=None,
     )
     outputs = list(
         engine.iter_outputs(

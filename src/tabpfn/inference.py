@@ -94,6 +94,7 @@ def _model_forward_kwargs(
     task_type: str,
     estimator_ids: list[int],
     additional_model_input: Any,
+    softmax_scaling_max_keys: int | None,
 ) -> dict[str, Any]:
     """Return the metadata arguments accepted by the architecture."""
     parameters = _forward_parameters(model)
@@ -104,6 +105,8 @@ def _model_forward_kwargs(
         kwargs["estimator_ids"] = estimator_ids
     if additional_model_input is not None:
         kwargs["additional_input"] = additional_model_input
+    if softmax_scaling_max_keys is not None:
+        kwargs["softmax_scaling_max_keys"] = softmax_scaling_max_keys
     return kwargs
 
 
@@ -810,6 +813,7 @@ class InferenceEngineOnDemand(MultiDeviceInferenceEngine):
             task_type=task_type,
             sample_weight_mode=self.ensemble_preprocessor.sample_weight_mode,
             additional_model_input=self.ensemble_preprocessor.additional_model_input,
+            softmax_scaling_max_keys=self.ensemble_preprocessor.softmax_scaling_max_keys,
         )
 
 
@@ -832,6 +836,7 @@ class InferenceEngineBatchedNoPreprocessing(SingleDeviceInferenceEngine):
         save_peak_mem: MemorySavingMode,
         inference_mode: bool,
         performance_options: PerformanceOptions,
+        softmax_scaling_max_keys: int | None,
     ) -> None:
         """Initialize the batched inference engine without preprocessing.
 
@@ -849,6 +854,7 @@ class InferenceEngineBatchedNoPreprocessing(SingleDeviceInferenceEngine):
             save_peak_mem: Whether to save peak memory usage.
             performance_options: Performance and memory options forwarded to
                 the model on each forward call.
+            softmax_scaling_max_keys: See `InferenceConfig.SOFTMAX_SCALING_MAX_KEYS`.
         """
         # Each entry of ``ensemble_configs`` is one estimator slot holding one
         # config per dataset in the batch (length == batch size). A single fused
@@ -874,6 +880,7 @@ class InferenceEngineBatchedNoPreprocessing(SingleDeviceInferenceEngine):
         self.ensemble_configs = ensemble_configs
         self.inference_mode = inference_mode
         self.performance_options = performance_options
+        self.softmax_scaling_max_keys = softmax_scaling_max_keys
 
         self.to(devices, self.force_inference_dtype, self.dtype_byte_size)
 
@@ -907,6 +914,7 @@ class InferenceEngineBatchedNoPreprocessing(SingleDeviceInferenceEngine):
                     task_type,
                     [config.estimator_id for config in self.ensemble_configs[i]],
                     additional_model_input=None,
+                    softmax_scaling_max_keys=self.softmax_scaling_max_keys,
                 )
                 with (
                     get_autocast_context(device, enabled=autocast),
@@ -1128,6 +1136,7 @@ class InferenceEngineCachePreprocessing(MultiDeviceInferenceEngine):
             task_type=task_type,
             sample_weight_mode=self.ensemble_preprocessor.sample_weight_mode,
             additional_model_input=self.ensemble_preprocessor.additional_model_input,
+            softmax_scaling_max_keys=self.ensemble_preprocessor.softmax_scaling_max_keys,
         )
 
     @override
@@ -1513,6 +1522,7 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
                 self.task_type,
                 [read[i].config.estimator_id for i in positions],
                 self.ensemble_preprocessor.additional_model_input,
+                self.ensemble_preprocessor.softmax_scaling_max_keys,
             )
             # Nothing reads this forward's input after it.
             x, x_kwargs = _model_input_arguments(X, device, given_up_to=model)
@@ -1730,6 +1740,7 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
             task_type,
             [member.config.estimator_id for member in members],
             self.ensemble_preprocessor.additional_model_input,
+            self.ensemble_preprocessor.softmax_scaling_max_keys,
         )
         row_weight_kwargs = _row_weight_kwargs(
             members, self.ensemble_preprocessor.sample_weight_mode, X.device, X.dtype
@@ -1853,6 +1864,7 @@ def _call_model_on_members(  # noqa: PLR0913
     task_type: str,
     sample_weight_mode: str | None,
     additional_model_input: Any,
+    softmax_scaling_max_keys: int | None,
 ) -> _MemberOutputs:
     """Forward the members, which share a model, from their train and test rows.
 
@@ -1901,6 +1913,7 @@ def _call_model_on_members(  # noqa: PLR0913
             task_type,
             [members[i].config.estimator_id for i in positions],
             additional_model_input,
+            softmax_scaling_max_keys,
         )
         with (
             get_autocast_context(device, enabled=autocast),

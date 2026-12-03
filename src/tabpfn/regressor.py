@@ -1047,6 +1047,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             row_weights=row_weights,
             sample_weight_mode=sample_weight_mode,
             additional_model_input=additional_model_input,
+            softmax_scaling_max_keys=self.inference_config_.SOFTMAX_SCALING_MAX_KEYS,
             source_decisions=source_decisions,
         )
         self.executor_ = create_inference_engine(
@@ -1504,6 +1505,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                     or performance_options.enable_torch_compile
                 ),
             ),
+            softmax_scaling_max_keys=self.inference_config_.SOFTMAX_SCALING_MAX_KEYS,
         )
 
         return self
