@@ -697,6 +697,11 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                     much higher inference time). Likewise, for scikit-learn, consider
                     passing `USE_SKLEARN_16_DECIMAL_PRECISION=True` as kwarg.
 
+                    For TabPFN-3 and older models, disabling fingerprint features can
+                    improve reproduciblity between hardware versions
+                    (`inference_config={"FINGERPRINT_FEATURE": False}`).
+                    However, this can harm accuracy and calibration.
+
             n_jobs:
                 Deprecated, use `n_preprocessing_jobs` instead.
                 This parameter never had any effect.
