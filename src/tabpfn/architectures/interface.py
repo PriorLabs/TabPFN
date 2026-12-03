@@ -14,6 +14,9 @@ import torch
 from pydantic.dataclasses import dataclass
 from torch import Tensor, nn
 
+AttentionReadout = Literal["decoder", "last_icl"]
+"""An attention layer whose weights over the training rows can be read out."""
+
 
 @dataclass
 class ArchitectureConfig:
@@ -200,6 +203,22 @@ class Architecture(nn.Module, ABC):
 
     Architectures are PyTorch modules, which is then wrapped by e.g.
     TabPFNClassifier or TabPFNRegressor to form the complete model.
+    """
+
+    supported_attention_readouts: frozenset[AttentionReadout] = frozenset()
+    """The attention readouts this architecture can return, see `attention_readout`.
+    """
+
+    attention_readout: AttentionReadout | None = None
+    """Which attention weights `forward` adds to its dict output, if any.
+
+    When set, and `forward` is called with `only_return_standard_out=False`, the
+    output gains an `"attention_readout"` entry of shape
+    `(test rows, batch size, train rows)`: the attention each test row pays to the
+    training rows, averaged over heads, summing to 1 over the training rows.
+    - `"decoder"`: the classification decoder, whose weights are the class vote.
+    - `"last_icl"`: the last in-context-learning attention layer.
+    The estimators' `get_attention_readout` set this for the duration of a call.
     """
 
     @overload

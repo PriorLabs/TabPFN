@@ -45,6 +45,7 @@ from tabpfn.architectures.interface import (
     DEFAULT_ESTIMATOR_BATCH_BUDGET,
     Architecture,
     ArchitectureConfig,
+    AttentionReadout,
     EstimatorBatchBudget,
     PerformanceOptions,
 )
@@ -57,6 +58,11 @@ from tabpfn.architectures.kv_cache import (
 from tabpfn.architectures.shared.attention_backends import (
     kv_grid_dtype,
     recorded_attention_backends,
+)
+from tabpfn.architectures.shared.attention_readout import (
+    capture_icl_attention_weights,
+    dense_cached_keys,
+    head_averaged_attention_weights,
 )
 from tabpfn.architectures.shared.chunked_evaluate import chunked_evaluate_maybe_inplace
 from tabpfn.architectures.shared.scaled_dot_product_attention import (
@@ -1106,6 +1112,38 @@ class ICLAttention(nn.Module):
             )
         return result, kv_entry
 
+    def attention_weights(
+        self,
+        x_BRE: torch.Tensor,
+        single_eval_pos: int,
+        *,
+        cached_kv: KVCacheEntry | QuantizedKVCacheEntry | None = None,
+    ) -> torch.Tensor:
+        """Attention of the test rows over the train rows, averaged over heads.
+
+        Takes the input of `forward`. Returns `(B, M, N)` for the M test rows and
+        N train rows: non-negative, summing to 1 over the train rows. `forward`
+        fuses this into attention kernels rather than materializing the O(N*M)
+        tensor.
+        """
+        B = x_BRE.shape[0]
+        if cached_kv is not None:
+            x_test_BME = x_BRE
+            k_BNJD = dense_cached_keys(cached_kv)
+        else:
+            N = single_eval_pos
+            x_test_BME = x_BRE[:, N:]
+            k_BNJD = self.k_projection(x_BRE[:, :N]).view(
+                B, N, self.num_kv_heads, self.head_dim
+            )
+            if self.num_kv_heads_test is not None:
+                k_BNJD = k_BNJD[:, :, : self.num_kv_heads_test]
+        M = x_test_BME.shape[1]
+        q_BMHD = self.q_projection(x_test_BME).view(B, M, self.num_heads, self.head_dim)
+        return head_averaged_attention_weights(
+            q_BMHD, k_BNJD, self.softmax_scaling_layer
+        )
+
 
 # ---------------------------------------------------------------------------
 # Transformer blocks
@@ -1683,6 +1721,8 @@ class TabPFNV3(Architecture):
     7. ICL transformer: y_encoder + standard attention (train-keys only) + decoder
     """
 
+    supported_attention_readouts = frozenset({"decoder", "last_icl"})
+
     def __init__(
         self,
         *,
@@ -1914,6 +1954,12 @@ class TabPFNV3(Architecture):
         )
 
         # ---- Stage 3: ICL ----
+        readout = None if only_return_standard_out else self.attention_readout
+        if readout == "decoder" and self.task_type != "multiclass":
+            raise ValueError(
+                "The decoder attention readout exists only for classification; "
+                "use attention_readout='last_icl' for regression."
+            )
         x_BRiD = x_BRiClE.flatten(-2)
         del x_BRiClE
 
@@ -1921,52 +1967,53 @@ class TabPFNV3(Architecture):
         kv_out: dict[int, KVCacheEntry | QuantizedKVCacheEntry] = {}
         kv_compute_dtype: torch.dtype | None = None
 
-        if kv_cache is not None and not kv_cache.is_empty():
-            # Cache path: no y_icl embedding; use cached K/V pairs
-            for layer_idx, block in enumerate(self.icl_blocks):
-                x_BRiD, _ = block(
-                    x_BRiD,
-                    0,
-                    performance_options.save_peak_memory_factor,
-                    cached_kv=kv_cache.kv[layer_idx],
-                )
-        else:
-            if num_train > 0:
-                y_icl = self._prepare_y(y, num_train, B)
-                y_icl_emb = self._embed_icl_y(y_icl)
-                x_BRiD[:, :num_train] = x_BRiD[:, :num_train] + y_icl_emb
-
-            if return_kv_cache:
+        with self._icl_readout_context(readout) as icl_readout:
+            if kv_cache is not None and not kv_cache.is_empty():
+                # Cache path: no y_icl embedding; use cached K/V pairs
                 for layer_idx, block in enumerate(self.icl_blocks):
-                    x_BRiD, kv_entry = block(
+                    x_BRiD, _ = block(
                         x_BRiD,
-                        num_train,
+                        0,
                         performance_options.save_peak_memory_factor,
-                        return_kv=True,
+                        cached_kv=kv_cache.kv[layer_idx],
                     )
-                    assert kv_entry.key is not None
-                    kv_compute_dtype = kv_entry.key.dtype
-                    kv_entry = kv_entry.at_storage_dtype(
-                        performance_options.kv_cache_dtype,
-                        follow_grid=performance_options.kv_cache_follows_attention_grid,
-                    )
-                    kv_out[layer_idx] = kv_entry
             else:
-                for block in self.icl_blocks:
-                    if performance_options.force_recompute_layer:
-                        x_BRiD, _ = torch.utils.checkpoint.checkpoint(
-                            block,
-                            x_BRiD,
-                            num_train,
-                            use_reentrant=False,
-                            save_peak_memory_factor=performance_options.save_peak_memory_factor,
-                        )
-                    else:
-                        x_BRiD, _ = block(
+                if num_train > 0:
+                    y_icl = self._prepare_y(y, num_train, B)
+                    y_icl_emb = self._embed_icl_y(y_icl)
+                    x_BRiD[:, :num_train] = x_BRiD[:, :num_train] + y_icl_emb
+
+                if return_kv_cache:
+                    for layer_idx, block in enumerate(self.icl_blocks):
+                        x_BRiD, kv_entry = block(
                             x_BRiD,
                             num_train,
                             performance_options.save_peak_memory_factor,
+                            return_kv=True,
                         )
+                        assert kv_entry.key is not None
+                        kv_compute_dtype = kv_entry.key.dtype
+                        kv_entry = kv_entry.at_storage_dtype(
+                            performance_options.kv_cache_dtype,
+                            follow_grid=performance_options.kv_cache_follows_attention_grid,
+                        )
+                        kv_out[layer_idx] = kv_entry
+                else:
+                    for block in self.icl_blocks:
+                        if performance_options.force_recompute_layer:
+                            x_BRiD, _ = torch.utils.checkpoint.checkpoint(
+                                block,
+                                x_BRiD,
+                                num_train,
+                                use_reentrant=False,
+                                save_peak_memory_factor=performance_options.save_peak_memory_factor,
+                            )
+                        else:
+                            x_BRiD, _ = block(
+                                x_BRiD,
+                                num_train,
+                                performance_options.save_peak_memory_factor,
+                            )
 
         x_BRiD = self.output_norm(x_BRiD)
 
@@ -2049,9 +2096,24 @@ class TabPFNV3(Architecture):
             }
             if train_emb is not None:
                 output["train_embeddings"] = train_emb.transpose(0, 1)
+            if readout == "decoder":
+                assert train_keys is not None
+                output["attention_readout"] = (
+                    self.many_class_decoder.attention_weights(train_keys, test_emb)
+                ).transpose(0, 1)
+            elif readout == "last_icl":
+                output["attention_readout"] = icl_readout[0].transpose(0, 1)
         if return_kv_cache:
             return output, built_cache
         return output
+
+    def _icl_readout_context(
+        self, readout: AttentionReadout | None
+    ) -> contextlib.AbstractContextManager[list[torch.Tensor]]:
+        """Records the last ICL block's attention weights if `readout` asks for them."""
+        if readout == "last_icl":
+            return capture_icl_attention_weights(self.icl_blocks[-1])
+        return contextlib.nullcontext([])
 
     @override
     def get_default_performance_options(self) -> PerformanceOptions:

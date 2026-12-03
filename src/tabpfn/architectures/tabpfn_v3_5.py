@@ -47,6 +47,7 @@ from tabpfn.architectures.interface import (
     DEFAULT_ESTIMATOR_BATCH_BUDGET,
     Architecture,
     ArchitectureConfig,
+    AttentionReadout,
     EstimatorBatchBudget,
     PerformanceOptions,
 )
@@ -59,6 +60,11 @@ from tabpfn.architectures.kv_cache import (
 from tabpfn.architectures.shared.attention_backends import (
     kv_grid_dtype,
     recorded_attention_backends,
+)
+from tabpfn.architectures.shared.attention_readout import (
+    capture_icl_attention_weights,
+    dense_cached_keys,
+    head_averaged_attention_weights,
 )
 from tabpfn.architectures.shared.chunked_evaluate import chunked_evaluate_maybe_inplace
 from tabpfn.architectures.shared.compile_utils import compile_when_enabled
@@ -1362,6 +1368,42 @@ class ICLAttention(nn.Module):
             )
         return result, kv_entry
 
+    def attention_weights(
+        self,
+        x_BRE: torch.Tensor,
+        single_eval_pos: int,
+        *,
+        cached_kv: KVCacheEntry | QuantizedKVCacheEntry | None = None,
+    ) -> torch.Tensor:
+        """Attention of the test rows over the train rows, averaged over heads.
+
+        Takes the input of `forward`. Returns `(B, M, N)` for the M test rows and
+        N train rows: non-negative, summing to 1 over the train rows. `forward`
+        fuses this into attention kernels rather than materializing the O(N*M)
+        tensor.
+        """
+        B = x_BRE.shape[0]
+        if cached_kv is not None:
+            x_test_BME = x_BRE
+            k_BNJD = dense_cached_keys(cached_kv)
+        else:
+            N = single_eval_pos
+            x_test_BME = x_BRE[:, N:]
+            k_BNJD = self.k_norm(
+                self.k_projection(x_BRE[:, :N]).view(
+                    B, N, self.num_kv_heads, self.head_dim
+                )
+            )
+            if self.num_kv_heads_test is not None:
+                k_BNJD = k_BNJD[:, :, : self.num_kv_heads_test]
+        M = x_test_BME.shape[1]
+        q_BMHD = self.q_norm(
+            self.q_projection(x_test_BME).view(B, M, self.num_heads, self.head_dim)
+        )
+        return head_averaged_attention_weights(
+            q_BMHD, k_BNJD, self.softmax_scaling_layer
+        )
+
 
 # ---------------------------------------------------------------------------
 # Transformer blocks
@@ -2041,6 +2083,20 @@ class MultiTaskHeads(nn.Module):
         """
         return self.many_class_decoder.project_keys(self.mlp_classification(train_emb))
 
+    def decoder_attention_weights(
+        self,
+        train_keys_BNHD: torch.Tensor,  # from project_decoder_keys
+        test_emb: torch.Tensor,  # (B, M, D)
+    ) -> torch.Tensor:
+        """The many-class decoder's attention over the train rows: `(B, M, N)`.
+
+        Runs the classification pre-head MLP on the test rows first, as `forward`
+        does. See `ManyClassDecoder.attention_weights`.
+        """
+        return self.many_class_decoder.attention_weights(
+            train_keys_BNHD, self.mlp_classification(test_emb)
+        )
+
     @override
     def forward(
         self,
@@ -2092,6 +2148,8 @@ class TabPFNV3p5(Architecture):
     6. Feature aggregator with feature interaction: transformer with aggregation tokens
     7. ICL transformer: y_encoder + standard attention (train-keys only) + decoder
     """
+
+    supported_attention_readouts = frozenset({"decoder", "last_icl"})
 
     def __init__(
         self,
@@ -2334,6 +2392,12 @@ class TabPFNV3p5(Architecture):
         )
 
         # ---- Stage 3: ICL ----
+        readout = None if only_return_standard_out else self.attention_readout
+        if readout == "decoder" and task_type != "multiclass":
+            raise ValueError(
+                "The decoder attention readout exists only for classification; "
+                "use attention_readout='last_icl' for regression."
+            )
         x_BRiD = x_BRiClE.flatten(-2)
         del x_BRiClE
         if self._icl_bf16:
@@ -2358,7 +2422,7 @@ class TabPFNV3p5(Architecture):
             if self._icl_bf16
             else contextlib.nullcontext()
         )
-        with icl_autocast_ctx:
+        with icl_autocast_ctx, self._icl_readout_context(readout) as icl_readout:
             if kv_cache is not None and not kv_cache.is_empty():
                 # Cache path: no y_icl embedding; use cached K/V pairs
                 for layer_idx, block in enumerate(self.icl_blocks):
@@ -2502,10 +2566,25 @@ class TabPFNV3p5(Architecture):
             }
             if train_emb is not None:
                 output["train_embeddings"] = train_emb.transpose(0, 1)
+            if readout == "decoder":
+                assert train_keys is not None
+                output["attention_readout"] = self.heads.decoder_attention_weights(
+                    train_keys, test_emb
+                ).transpose(0, 1)
+            elif readout == "last_icl":
+                output["attention_readout"] = icl_readout[0].transpose(0, 1)
 
         if return_kv_cache:
             return output, built_cache
         return output
+
+    def _icl_readout_context(
+        self, readout: AttentionReadout | None
+    ) -> contextlib.AbstractContextManager[list[torch.Tensor]]:
+        """Records the last ICL block's attention weights if `readout` asks for them."""
+        if readout == "last_icl":
+            return capture_icl_attention_weights(self.icl_blocks[-1])
+        return contextlib.nullcontext([])
 
     @override
     def get_default_performance_options(self) -> PerformanceOptions:
