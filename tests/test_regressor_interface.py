@@ -3506,6 +3506,28 @@ def test__fit__rejected_1d_refit_after_2d_target__keeps_the_earlier_fit(
     np.testing.assert_array_equal(reg.predict(X[30:]), before)
 
 
+def test__fit_with_differentiable_input__after_2d_target__replaces_the_earlier_fit(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    """A fit on several targets leaves no ensemble configs to reuse, and a rejected
+    differentiable fit must leave it usable.
+    """
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+    reg.fit(X[:30], Y[:30])
+    before = reg.predict(X[30:])
+    reg.set_params(differentiable_input=True)
+    X_train = torch.tensor(X[:30])
+
+    with pytest.raises(ValueError, match="Constant or near-constant"):
+        reg.fit_with_differentiable_input(X_train, torch.full((30,), 3.0))
+    np.testing.assert_array_equal(reg.predict(X[30:]), before)
+
+    reg.fit_with_differentiable_input(X_train, torch.tensor(Y[:30, 0]))
+    assert reg.target_estimators_ is None
+    reg.forward(torch.tensor(X[30:]), use_inference_mode=True)
+
+
 def test__fit__2d_target_inside_overwrite_fit_input__fits_every_target() -> None:
     """Every target is fitted on the caller's `X`, so no target's fit may write into
     it, even when the caller lets `fit` overwrite its input.

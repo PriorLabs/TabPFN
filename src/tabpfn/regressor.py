@@ -1470,7 +1470,6 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 fit multiple times.
         """
         reject_group_col(self.group_col, "fit_from_preprocessed")
-        self._set_single_target()
         self.y_train_mean_ = y_train_mean
         self.y_train_std_ = y_train_std
         if self.fit_mode != "batched":
@@ -1533,6 +1532,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             ),
         )
 
+        self._set_single_target()
         return self
 
     def fit_with_differentiable_input(self, X: torch.Tensor, y: torch.Tensor) -> Self:
@@ -1563,10 +1563,13 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             )
             self.fit_mode = "fit_preprocessors"
 
-        self._set_single_target()
         static_seed, rng = infer_random_state(self.random_state)
 
-        is_first_fit_call = not hasattr(self, "models_")
+        # A fit on several targets leaves no ensemble configs on this regressor to
+        # reuse, so the next differentiable fit starts from scratch.
+        is_first_fit_call = (
+            not hasattr(self, "models_") or self.target_estimators_ is not None
+        )
         if is_first_fit_call:
             byte_size = self._initialize_model_variables()
             ensemble_configs, X = self._initialize_for_differentiable_input(
@@ -1650,6 +1653,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             y_raw=y_float.detach().cpu().float().numpy()
         )
 
+        self._set_single_target()
         return self
 
     @config_context(transform_output="default")  # type: ignore
@@ -1872,8 +1876,9 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
     def _set_single_target(self) -> None:
         """Leave the state of an earlier fit on several targets.
 
-        `fit` calls this only once it has succeeded, so that a rejected refit on
-        one target leaves an earlier fit on several targets usable.
+        Every single-target fit calls this only once it has succeeded, so that a
+        rejected refit on one target leaves an earlier fit on several targets
+        usable.
         """
         self.target_estimators_ = None
         self.n_outputs_ = 1
