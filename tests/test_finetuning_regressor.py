@@ -28,6 +28,7 @@ from tabpfn.architectures.shared.bar_distribution import BarDistribution
 from tabpfn.constants import ModelVersion
 from tabpfn.finetuning.data_util import (
     RegressorBatch,
+    _target_frame_std,
     get_preprocessed_dataset_chunks,
     meta_dataset_collator,
 )
@@ -577,6 +578,81 @@ def test_regressor_dataset_and_collator_batches_type(
             rtol=1e-5,
         )
         break
+
+
+@pytest.mark.parametrize(
+    ("mean", "std", "expected_std"),
+    [
+        (3.0, 2.0, 2.0),  # Borders stay increasing: the std is kept.
+        (0.0, 1e-20, 1e-20),  # A constant 0 target keeps distinct borders.
+        (3.0, 1e-20, 3.0),  # Constant: the borders collapse onto the mean.
+        (0.5, 1e-20, 1.0),
+        (-1e9, 1e-20, 1e9),
+        (1000.0, 1e-9, 1000.0),  # Nearly constant: collapses in float32.
+    ],
+)
+def test__target_frame_std__falls_back_when_raw_borders_collapse(
+    mean: float, std: float, expected_std: float
+) -> None:
+    znorm_borders = torch.linspace(-3.0, 3.0, steps=101)
+    assert _target_frame_std(znorm_borders, mean, std) == expected_std
+
+
+@pytest.mark.parametrize(
+    ("constant", "expected_std"), [(3.0, 3.0), (0.5, 1.0), (-1e9, 1e9)]
+)
+def test__dataset_getitem__constant_context_target__keeps_borders_increasing(
+    regressor_instance: TabPFNRegressor, constant: float, expected_std: float
+) -> None:
+    """A constant context target must not collapse the raw-space borders."""
+    X = rng.normal(size=(40, 3))
+    y = np.full(40, constant)
+    dataset_collection = get_preprocessed_dataset_chunks(
+        regressor_instance,
+        [X],
+        [y],
+        train_test_split,
+        100,
+        model_type="regressor",
+        equal_split_size=True,
+        data_shuffle_seed=42,
+        preprocessing_random_state=0,
+    )
+
+    batch = dataset_collection[0]
+
+    assert isinstance(batch, RegressorBatch)
+    assert batch.y_train_mean == constant
+    assert batch.y_train_std == expected_std
+    assert bool((batch.raw_space_bardist.borders.diff() > 0).all())
+    np.testing.assert_array_equal(batch.y_query.numpy(), 0.0)
+
+
+def test__finetuned_tabpfn_regressor__fit_with_target_constant_in_most_chunks(
+    synthetic_regression_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    """Chunks whose context target is constant must not abort finetuning."""
+    X, _ = synthetic_regression_data
+    y = np.full(X.shape[0], 3.0)
+    y[0] = 4.0  # Not constant overall, but constant in most chunks.
+
+    finetuned_reg = FinetunedTabPFNRegressor(
+        device="cpu",
+        epochs=1,
+        n_finetune_ctx_plus_query_samples=50,
+        n_estimators_finetune=1,
+        n_estimators_validation=1,
+        n_estimators_final_inference=1,
+        random_state=0,
+    )
+    with mock.patch(
+        "tabpfn.architectures.tabpfn_v3_5.TabPFNV3p5.forward",
+        autospec=True,
+        side_effect=create_mock_architecture_forward_regression(),
+    ):
+        finetuned_reg.fit(X, y)
+
+    assert finetuned_reg.is_fitted_
 
 
 @pytest.mark.parametrize(
