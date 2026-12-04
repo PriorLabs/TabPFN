@@ -78,6 +78,22 @@ def test__fit__forwards_additional_model_input_unchanged(
     assert all(call is _NOT_GIVEN for call in calls)
 
 
+def test__fit__2d_target__forwards_additional_model_input_to_every_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    X, _ = _data()
+    Y = np.stack([X[:, 0], X[:, 1]], axis=1)
+    estimator = TabPFNRegressor(n_estimators=1, device="cpu")
+    calls = _record_additional_input(monkeypatch, estimator, X, Y)
+    additional_model_input = {"anything": [1, 2, 3]}
+
+    estimator.fit(X, Y, additional_model_input=additional_model_input)
+
+    assert estimator.predict(X[:4]).shape == (4, 2)
+    assert calls
+    assert all(call is additional_model_input for call in calls)
+
+
 def test__pipeline__routes_additional_model_input_to_fit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

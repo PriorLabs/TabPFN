@@ -529,7 +529,7 @@ _EMPTIED_FIT_FRAMES: weakref.WeakValueDictionary[int, pd.DataFrame] = (
 
 
 @contextlib.contextmanager
-def overwrite_fit_input() -> Iterator[None]:
+def overwrite_fit_input(*, enabled: bool = True) -> Iterator[None]:
     """Let a `fit` inside this block write into the array it is given.
 
     For a caller that hands over a large, writeable float32 array it no longer
@@ -559,8 +559,11 @@ def overwrite_fit_input() -> Iterator[None]:
     released, and for a frame that a fit emptied. A fit never writes into or releases
     memory that a read-only array holds, that maps a file (`np.memmap`, `mmap`), or
     that another fitted model reads. It copies instead.
+
+    With `enabled=False`, a `fit` inside this block gives up nothing, even inside an
+    enclosing `overwrite_fit_input()`.
     """
-    token = _OVERWRITE_FIT_INPUT.set(True)
+    token = _OVERWRITE_FIT_INPUT.set(enabled)
     try:
         yield
     finally:
