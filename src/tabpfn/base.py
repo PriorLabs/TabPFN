@@ -104,7 +104,11 @@ from tabpfn.validation import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from tabpfn.architectures.interface import Architecture, ArchitectureConfig
+    from tabpfn.architectures.interface import (
+        Architecture,
+        ArchitectureConfig,
+        AttentionReadout,
+    )
     from tabpfn.classifier import TabPFNClassifier
     from tabpfn.constants import MemorySavingMode, YType
     from tabpfn.inference import _PerDeviceModelCache
@@ -1622,3 +1626,139 @@ def get_embeddings(
         embeddings.append(embed.squeeze().cpu().numpy())
 
     return np.array(embeddings)
+
+
+def _attention_readout_architectures(
+    model: TabPFNClassifier | TabPFNRegressor,
+    layer: AttentionReadout,
+    is_regressor: bool,  # noqa: FBT001
+) -> list[Architecture]:
+    """Every model copy the readout runs on, after checking each supports `layer`."""
+    if layer == "decoder" and is_regressor:
+        raise TabPFNValidationError(
+            "The regressor has no attention decoder; its output head is a linear "
+            "layer. Use layer='last_icl' to read out the last attention layer."
+        )
+    if layer not in ("decoder", "last_icl"):
+        raise TabPFNValidationError(
+            f"Unknown attention readout layer {layer!r}; expected 'decoder' or "
+            "'last_icl'."
+        )
+    executor = model.executor_
+    if not isinstance(
+        executor,
+        (
+            InferenceEngineOnDemand,
+            InferenceEngineCachePreprocessing,
+            InferenceEngineExplicitKVCache,
+        ),
+    ):
+        raise TabPFNValidationError(
+            "get_attention_readout needs a model fitted with `fit`; models fitted "
+            "with `fit_from_preprocessed` are not supported."
+        )
+    architectures = [m for cache in executor.model_caches for m in cache.models()]
+    for architecture in architectures:
+        if layer not in architecture.supported_attention_readouts:
+            raise TabPFNValidationError(
+                f"The {type(architecture).__name__} architecture does not support "
+                f"the {layer!r} attention readout. It is available for TabPFN v3 "
+                "and v3.5 checkpoints."
+            )
+    return architectures
+
+
+def get_attention_readout(
+    model: TabPFNClassifier | TabPFNRegressor,
+    X: XType,
+    layer: AttentionReadout,
+    *,
+    average_over_estimators: bool = True,
+) -> np.ndarray:
+    """Read out the attention each test row pays to the training rows.
+
+    TabPFN predicts a test row by attending to the training rows. This returns
+    those attention weights for one attention layer, averaged over its heads.
+
+    Args:
+        model: A fitted TabPFNClassifier or TabPFNRegressor with a TabPFN v3 or
+            v3.5 checkpoint.
+        X: The test rows.
+        layer: Which attention to read out.
+            - ``"decoder"`` (classification only): the decoder head. The
+              prediction is the average of the training labels weighted by
+              these weights, so summing a test row's weights per training label
+              gives its class vote. With ``softmax_temperature=1.0`` and
+              ``balance_probabilities=False`` the ensemble average of the vote
+              is ``predict_proba``, up to the head's log clamping.
+            - ``"last_icl"``: the last in-context-learning attention layer, for
+              both tasks. Its output still passes through an MLP and the output
+              head, so these weights show which training rows a test row looked
+              at last, not how much each one moves the prediction.
+        average_over_estimators: If True, average the weights over the ensemble
+            members. If False, keep one matrix per member.
+
+    Returns:
+        Shape ``(n_test, n_train)`` when ``average_over_estimators`` is True,
+        else ``(n_estimators, n_test, n_train)``. Column ``j`` is the training
+        row at position ``j`` of the data passed to ``fit``. Each member's
+        weights are non-negative and sum to 1 over the training rows. Rows a
+        member did not see, because of row subsampling, get weight 0 for that
+        member. The array has ``n_estimators * n_test * n_train`` float32 values
+        before averaging, so predict on few test rows when the context is large.
+
+    Raises:
+        TabPFNValidationError: If the model or ``layer`` does not support the
+            readout, or the model was fitted with ``fit_from_preprocessed``.
+    """
+    check_is_fitted(model)
+    # Avoid circular imports
+    from tabpfn.regressor import TabPFNRegressor  # noqa: PLC0415
+
+    is_regressor = isinstance(model, TabPFNRegressor)
+    architectures = _attention_readout_architectures(model, layer, is_regressor)
+    executor = model.executor_
+
+    check_input_shape_matches(X, estimator=model)
+    X, _ = transform_columns(model, X)
+    X = clean_predict_input(model, X)
+
+    n_train = model.n_train_samples_
+    member_rows = model.ensemble_preprocessor_.subsample_row_indices
+    weights: list[np.ndarray] = []
+    try:
+        for architecture in architectures:
+            architecture.attention_readout = layer
+        for member, (output, _) in enumerate(
+            executor.iter_outputs(
+                X,
+                autocast=model.use_autocast_,
+                task_type="regression" if is_regressor else "multiclass",
+                only_return_standard_out=False,
+            )
+        ):
+            output_dict = typing.cast("dict[str, torch.Tensor]", output)
+            member_weights = (
+                output_dict["attention_readout"].squeeze(1).float().cpu().numpy()
+            )
+            rows = None if member_rows is None else member_rows[member]
+            n_member_rows = n_train if rows is None else len(rows)
+            if member_weights.shape[1] != n_member_rows:
+                raise RuntimeError(
+                    f"Ensemble member {member} attended to "
+                    f"{member_weights.shape[1]} training rows, expected "
+                    f"{n_member_rows}; cannot map its weights to the training rows."
+                )
+            if rows is not None:
+                full = np.zeros((member_weights.shape[0], n_train), np.float32)
+                np.add.at(full, (slice(None), rows), member_weights)
+                member_weights = full
+            weights.append(member_weights)
+    finally:
+        # Read the copies again: the engine may have made new ones, copying the flag.
+        for cache in executor.model_caches:
+            for architecture in cache.models():
+                architecture.attention_readout = None
+
+    stacked = np.stack(weights)
+    return stacked.mean(axis=0) if average_over_estimators else stacked
