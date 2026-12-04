@@ -293,6 +293,19 @@ def _chunk_data_stratified(
     )
 
 
+def _target_frame_std(znorm_borders: torch.Tensor, mean: float, std: float) -> float:
+    """Return ``std``, or a scale based on ``mean`` if the raw borders collapse.
+
+    For a (nearly) constant context target the std is about 0, so the borders
+    mapped back to raw space collapse onto the mean in float32 and are no longer
+    a valid bar distribution.
+    """
+    raw_borders = (znorm_borders.cpu().double() * std + mean).float()
+    if bool((raw_borders.diff() > 0).all()):
+        return std
+    return max(1.0, abs(mean))
+
+
 class DatasetCollectionWithPreprocessing(torch.utils.data.Dataset):
     """Manages a collection of dataset configurations for lazy processing.
 
@@ -445,9 +458,10 @@ class DatasetCollectionWithPreprocessing(torch.utils.data.Dataset):
         if is_regression_task:
             frame = StandardizeTarget().fit(y_train_raw)
             train_mean, train_std = frame.mean_, frame.std_
+            znorm_borders = znorm_space_bardist_.borders
+            train_std = _target_frame_std(znorm_borders, train_mean, train_std)
 
             y_test_standardized = (y_test_raw - train_mean) / train_std
-            znorm_borders = znorm_space_bardist_.borders
             raw_space_bardist_ = (
                 FullSupportBarDistribution(
                     znorm_borders.cpu().double() * train_std
