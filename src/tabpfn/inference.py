@@ -6,14 +6,13 @@ from __future__ import annotations
 
 import dataclasses
 import time
-import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import copy, deepcopy
 from functools import partial
 from inspect import Parameter, signature
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, TypeVar
 from typing_extensions import override
 
 import joblib
@@ -21,7 +20,11 @@ import numpy as np
 import torch
 
 from tabpfn.architectures.interface import EstimatorBatchBudget
-from tabpfn.architectures.kv_cache import KV_CACHE_PRECISION_DTYPES, KVCache
+from tabpfn.architectures.kv_cache import (
+    KV_CACHE_PRECISION_DTYPES,
+    KVCache,
+    KVCachePrecision,
+)
 from tabpfn.architectures.shared.workarounds_mps_bugs import (
     maybe_replace_linears_on_mps,
 )
@@ -1079,16 +1082,17 @@ class InferenceEngineCachePreprocessing(MultiDeviceInferenceEngine):
 
 
 def _resolve_kv_cache_precision(
-    kv_cache_precision: Literal["auto", "int8", "fp8", "adaptive", "int4"] | None,
+    kv_cache_precision: KVCachePrecision | None,
     *,
     architecture: Architecture,
     device: torch.device,
-) -> Literal["auto", "int8", "fp8", "adaptive", "int4"]:
+) -> KVCachePrecision:
     """Resolve the KV cache dtype against ``architecture`` and ``device``.
 
     Raises:
         ValueError: If ``"fp8"`` is requested on MPS, which has no float8
-            casts. Rejected here, before any fitting work starts; the rest of
+            casts, or if ``architecture`` does not support the requested
+            precision. Rejected here, before any fitting work starts; the rest of
             the fp8 path can then assume a capable device.
     """
     if kv_cache_precision == "fp8" and device.type == "mps":
@@ -1100,14 +1104,11 @@ def _resolve_kv_cache_precision(
     if kv_cache_precision is None:
         return "int8" if "int8" in supported else "auto"
     if kv_cache_precision not in supported:
-        warnings.warn(
+        raise ValueError(
             f"kv_cache_precision={kv_cache_precision!r} is not supported by "
-            f"{type(architecture).__name__} (supported: {supported}); "
-            "falling back to 'auto' (the KV cache is not quantized).",
-            UserWarning,
-            stacklevel=2,
+            f"{type(architecture).__name__} (supported: {supported}). Pass one of "
+            "those, or None for the architecture's default."
         )
-        return "auto"
     return kv_cache_precision
 
 
@@ -1152,8 +1153,7 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
         autocast: bool,
         task_type: str,
         keep_cache_on_device: bool = True,
-        kv_cache_precision: Literal["auto", "int8", "fp8", "adaptive", "int4"]
-        | None = None,
+        kv_cache_precision: KVCachePrecision | None = None,
         kv_cache_on_host: bool | None = None,
         enable_torch_compile: bool = False,
     ) -> None:

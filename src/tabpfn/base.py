@@ -60,6 +60,7 @@ from tabpfn.validation import (
 
 if TYPE_CHECKING:
     from tabpfn.architectures.interface import Architecture, ArchitectureConfig
+    from tabpfn.architectures.kv_cache import KVCachePrecision
     from tabpfn.classifier import TabPFNClassifier
     from tabpfn.constants import MemorySavingMode
     from tabpfn.preprocessing.ensemble import TabPFNEnsemblePreprocessor
@@ -339,8 +340,7 @@ def create_inference_engine(  # noqa: PLR0913
     task_type: str,
     inference_mode: bool = True,
     keep_cache_on_device: bool = True,
-    kv_cache_precision: Literal["auto", "int8", "fp8", "adaptive", "int4"]
-    | None = None,
+    kv_cache_precision: KVCachePrecision | None = None,
     kv_cache_on_host: bool | None = None,
     enable_torch_compile: bool = False,
 ) -> InferenceEngine:

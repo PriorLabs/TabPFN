@@ -153,14 +153,11 @@ def test_resolve_accepts_fp8_and_default_stays_int8() -> None:
     assert _resolve_kv_cache_precision(None, architecture=arch, device=cpu) == "int8"
 
 
-def test_resolve_falls_back_to_auto_when_unsupported() -> None:
+def test_resolve_raises_when_unsupported() -> None:
     arch = _FakeArchitecture(("auto",))
-    with pytest.warns(UserWarning, match="not supported"):
-        assert (
-            _resolve_kv_cache_precision(
-                "fp8", architecture=arch, device=torch.device("cpu")
-            )
-            == "auto"
+    with pytest.raises(ValueError, match="not supported"):
+        _resolve_kv_cache_precision(
+            "fp8", architecture=arch, device=torch.device("cpu")
         )
 
 

@@ -141,6 +141,7 @@ if TYPE_CHECKING:
         ArchitectureConfig,
         PerformanceOptions,
     )
+    from tabpfn.architectures.kv_cache import KVCachePrecision
     from tabpfn.constants import MemorySavingMode
     from tabpfn.inference_config import InferenceConfig
     from tabpfn.preprocessing.row_weights import SampleWeightMode
@@ -318,8 +319,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         memory_saving_mode: MemorySavingMode = "auto",
         enable_torch_compile: bool = False,
         keep_cache_on_device: bool = True,
-        kv_cache_precision: Literal["auto", "int8", "fp8", "adaptive", "int4"]
-        | None = None,
+        kv_cache_precision: KVCachePrecision | None = None,
         kv_cache_on_host: bool | None = None,
         random_state: int | np.random.RandomState | np.random.Generator | None = 0,
         n_jobs: Annotated[int | None, deprecated("Use n_preprocessing_jobs")] = None,
@@ -582,8 +582,8 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 on the grid an attention backend already rounded the keys and
                 values to (one that declares `kv_grid_dtype` and took the call),
                 and as `"int8"` otherwise. Requesting a
-                quantized precision on an architecture that cannot quantize
-                warns and falls back to `"auto"`.
+                precision the architecture does not support raises a
+                `ValueError`.
 
             kv_cache_on_host:
                 Only relevant when `fit_mode="fit_with_cache"`. Whether the

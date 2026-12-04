@@ -1354,8 +1354,8 @@ def test__explicit_kv_cache__on_host__reaches_the_cache_build(
     assert _cache_build_options(kv_cache_on_host=on_host).kv_cache_on_host is on_host
 
 
-def test__resolve_kv_cache_precision__warns_when_unsupported() -> None:
-    """int8 on a v2 architecture (which cannot quantize) warns and uses 'auto'."""
+def test__resolve_kv_cache_precision__unsupported__raises() -> None:
+    """int8 on a v2 architecture (which cannot quantize) raises."""
     arch = tabpfn_v2.get_architecture(
         tabpfn_v2.TabPFNV2Config(
             max_num_classes=10,
@@ -1367,11 +1367,10 @@ def test__resolve_kv_cache_precision__warns_when_unsupported() -> None:
             seed=0,
         ),
     )
-    with pytest.warns(UserWarning, match="not supported"):
-        resolved = _resolve_kv_cache_precision(
+    with pytest.raises(ValueError, match="not supported"):
+        _resolve_kv_cache_precision(
             "int8", architecture=arch, device=torch.device("cpu")
         )
-    assert resolved == "auto"
 
 
 def test__prepare_model_inputs__row_blocks__match_one_concatenation(

@@ -16,7 +16,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 import torch
 from torch import Tensor
@@ -25,6 +25,9 @@ _T = TypeVar("_T")
 
 QUANTIZED_KV_DTYPE: torch.dtype = torch.int8  # default
 FP8_KV_DTYPE: torch.dtype = torch.float8_e4m3fn
+
+#: The values of ``kv_cache_precision``.
+KVCachePrecision = Literal["auto", "int8", "fp8", "adaptive", "int4"]
 
 #: Storage dtype for each quantized ``kv_cache_precision`` value.
 KV_CACHE_PRECISION_DTYPES: dict[str, torch.dtype] = {
