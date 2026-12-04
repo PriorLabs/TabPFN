@@ -1421,6 +1421,58 @@ def initialize_model_variables_helper(
     return byte_size
 
 
+def merge_inference_config_fields(
+    estimator: TabPFNClassifier | TabPFNRegressor, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Fold the `inference_config__FIELD` entries of `params` into `inference_config`.
+
+    scikit-learn names a part of a parameter `parameter__part`, which is how a
+    parameter grid names a single field of `inference_config`. The fields are merged
+    into a copy of the `inference_config` dict: the one in `params` if it has one,
+    the estimator's otherwise.
+
+    Returns:
+        `params` with the `inference_config__FIELD` entries replaced by one
+        `inference_config` entry, or `params` itself if it has no such entry.
+
+    Raises:
+        ValueError: If a field is not a field of `InferenceConfig`, or if
+            `inference_config` is neither a dict nor None.
+    """
+    prefix = "inference_config__"
+    fields = {
+        name.removeprefix(prefix): value
+        for name, value in params.items()
+        if name.startswith(prefix)
+    }
+    if not fields:
+        return params
+
+    known = {field.name for field in dataclasses.fields(InferenceConfig)}
+    unknown = sorted(set(fields) - known)
+    if unknown:
+        raise ValueError(
+            f"Invalid parameter(s) {[prefix + name for name in unknown]}: "
+            "`InferenceConfig` has no such field. See "
+            "`tabpfn.inference_config.InferenceConfig` for the available fields."
+        )
+
+    inference_config = params.get("inference_config", estimator.inference_config)
+    if inference_config is not None and not isinstance(inference_config, dict):
+        raise ValueError(
+            "`inference_config__FIELD` parameters need `inference_config` to be a "
+            f"dict or None, not `{type(inference_config).__name__}`. Pass the "
+            "settings to change as a dict instead, e.g. "
+            '`inference_config={"POLYNOMIAL_FEATURES": "all"}`.'
+        )
+
+    merged = {
+        name: value for name, value in params.items() if not name.startswith(prefix)
+    }
+    merged["inference_config"] = {**(inference_config or {}), **fields}
+    return merged
+
+
 def _resolve_overrides(
     estimator: TabPFNClassifier | TabPFNRegressor,
     user_config: dict | InferenceConfig | None,

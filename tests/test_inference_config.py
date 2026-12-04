@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import sklearn.datasets
 import torch
+from sklearn.model_selection import GridSearchCV
 
 from tabpfn import TabPFNClassifier, TabPFNRegressor
 from tabpfn.architectures import tabpfn_v2_5
@@ -1092,3 +1093,112 @@ def test__regressor_average_before_softmax__reaches_the_predictions() -> None:
     np.testing.assert_allclose(from_checkpoint, from_argument)
     assert not np.allclose(from_checkpoint, untouched)
     np.testing.assert_allclose(argument_over_checkpoint, untouched)
+
+
+# =============================================================================
+# `inference_config__FIELD` keys in `set_params`
+# =============================================================================
+
+
+@pytest.mark.parametrize("estimator_class", [TabPFNClassifier, TabPFNRegressor])
+def test__set_params__inference_config_field__is_stored_in_a_dict(
+    estimator_class: type[TabPFNClassifier] | type[TabPFNRegressor],
+) -> None:
+    estimator = estimator_class()
+
+    estimator.set_params(inference_config__POLYNOMIAL_FEATURES="all")
+
+    assert estimator.inference_config == {"POLYNOMIAL_FEATURES": "all"}
+
+
+@pytest.mark.parametrize("estimator_class", [TabPFNClassifier, TabPFNRegressor])
+def test__set_params__inference_config_field__is_merged_into_a_copy_of_the_dict(
+    estimator_class: type[TabPFNClassifier] | type[TabPFNRegressor],
+) -> None:
+    """The fields already set stay, and the dict the caller passed is not modified."""
+    given = {"FINGERPRINT_FEATURE": False}
+    estimator = estimator_class(inference_config=given)
+
+    estimator.set_params(inference_config__POLYNOMIAL_FEATURES="all")
+
+    assert estimator.inference_config == {
+        "FINGERPRINT_FEATURE": False,
+        "POLYNOMIAL_FEATURES": "all",
+    }
+    assert given == {"FINGERPRINT_FEATURE": False}
+
+
+@pytest.mark.parametrize("estimator_class", [TabPFNClassifier, TabPFNRegressor])
+def test__set_params__inference_config_with_one_of_its_fields__field_is_applied_last(
+    estimator_class: type[TabPFNClassifier] | type[TabPFNRegressor],
+) -> None:
+    """As for nested parameters in scikit-learn, whatever the keyword order."""
+    estimator = estimator_class()
+
+    estimator.set_params(
+        inference_config__POLYNOMIAL_FEATURES="all",
+        inference_config={"POLYNOMIAL_FEATURES": "no", "FINGERPRINT_FEATURE": False},
+    )
+
+    assert estimator.inference_config == {
+        "POLYNOMIAL_FEATURES": "all",
+        "FINGERPRINT_FEATURE": False,
+    }
+
+
+@pytest.mark.parametrize("estimator_class", [TabPFNClassifier, TabPFNRegressor])
+def test__set_params__unknown_inference_config_field__raises(
+    estimator_class: type[TabPFNClassifier] | type[TabPFNRegressor],
+) -> None:
+    estimator = estimator_class()
+
+    with pytest.raises(ValueError, match="NOT_A_FIELD"):
+        estimator.set_params(inference_config__NOT_A_FIELD=1)
+
+
+def test__set_params__inference_config_field_on_a_config_object__raises() -> None:
+    """The deprecated object form is not extended, the error names the dict form."""
+    estimator = TabPFNClassifier(
+        inference_config=InferenceConfig.get_default("multiclass", ModelVersion.V2_5)
+    )
+
+    with pytest.raises(ValueError, match="dict"):
+        estimator.set_params(inference_config__POLYNOMIAL_FEATURES="all")
+
+
+def test__classifier_grid_search__over_an_inference_config_field__tunes_it(
+    classification_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    X, y = classification_data
+    clf = TabPFNClassifier(model_path=_classifier_specs(), device="cpu")
+
+    search = GridSearchCV(
+        clf,
+        {"inference_config__OUTLIER_REMOVAL_STD": [3.0, 6.0]},
+        cv=2,
+        error_score="raise",
+    )
+    search.fit(X, y)
+
+    # Neither candidate is the default, so a field that got lost would show here.
+    best = search.best_params_["inference_config__OUTLIER_REMOVAL_STD"]
+    assert best == search.best_estimator_.get_inference_config().OUTLIER_REMOVAL_STD
+
+
+def test__regressor_grid_search__over_an_inference_config_field__tunes_it() -> None:
+    X, y = sklearn.datasets.make_regression(
+        n_samples=30, n_features=4, noise=10.0, random_state=0
+    )
+    reg = TabPFNRegressor(model_path=_make_regressor_specs(), device="cpu")
+
+    search = GridSearchCV(
+        reg,
+        {"inference_config__OUTLIER_REMOVAL_STD": [3.0, 6.0]},
+        cv=2,
+        error_score="raise",
+    )
+    search.fit(X, y)
+
+    # Neither candidate is the default, so a field that got lost would show here.
+    best = search.best_params_["inference_config__OUTLIER_REMOVAL_STD"]
+    assert best == search.best_estimator_.get_inference_config().OUTLIER_REMOVAL_STD
