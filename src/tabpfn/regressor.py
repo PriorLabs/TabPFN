@@ -158,6 +158,7 @@ if TYPE_CHECKING:
         ArchitectureConfig,
         PerformanceOptions,
     )
+    from tabpfn.architectures.kv_cache import KVCachePrecision
     from tabpfn.constants import MemorySavingMode, XType, YType
     from tabpfn.inference import InferenceEngine
     from tabpfn.inference_config import InferenceConfig
@@ -427,7 +428,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         memory_saving_mode: MemorySavingMode = "auto",
         enable_torch_compile: bool = False,
         keep_cache_on_device: bool = True,
-        kv_cache_precision: Literal["auto", "int8", "fp8", "adaptive"] | None = None,
+        kv_cache_precision: KVCachePrecision | None = None,
         kv_cache_on_host: bool | None = None,
         random_state: int | np.random.RandomState | np.random.Generator | None = 0,
         n_jobs: Annotated[int | None, deprecated("Use n_preprocessing_jobs")] = None,
@@ -681,13 +682,15 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 architecture default (`"int8"` when it can quantize, e.g. TabPFN-3,
                 else `"auto"`); `"int8"` quantizes the key-value cache to save
                 memory; `"fp8"` stores it as 8-bit floats instead (same size,
-                float rounding semantics; not supported on MPS);
+                float rounding semantics; not supported on MPS); `"int4"` stores
+                it at about 4.5 bits per number, where the architecture supports it
+                (not supported on MPS);
                 `"auto"` keeps the computed dtype; `"adaptive"` stores the cache
                 on the grid an attention backend already rounded the keys and
                 values to (one that declares `kv_grid_dtype` and took the call),
-                and as `"int8"` otherwise. Requesting a
-                quantized precision on an architecture that cannot quantize
-                warns and falls back to `"auto"`.
+                and as `"int8"` otherwise; on an architecture without it, as
+                `None`. Requesting another precision the architecture does not
+                support raises a `ValueError`.
 
             kv_cache_on_host:
                 Only relevant when `fit_mode="fit_with_cache"`. Whether the
