@@ -683,7 +683,8 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 else `"auto"`); `"int8"` quantizes the key-value cache to save
                 memory; `"fp8"` stores it as 8-bit floats instead (same size,
                 float rounding semantics; not supported on MPS); `"int4"` stores
-                it at about 4.5 bits per number, where the architecture supports it;
+                it at about 4.5 bits per number, where the architecture supports it
+                (not supported on MPS);
                 `"auto"` keeps the computed dtype; `"adaptive"` stores the cache
                 on the grid an attention backend already rounded the keys and
                 values to (one that declares `kv_grid_dtype` and took the call),

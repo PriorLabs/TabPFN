@@ -161,12 +161,13 @@ def test_resolve_raises_when_unsupported() -> None:
         )
 
 
-def test_resolve_rejects_fp8_on_mps() -> None:
-    """MPS has no float8 casts; requesting fp8 there fails fast at resolution."""
-    arch = _FakeArchitecture(("auto", "int8", "fp8"))
+@pytest.mark.parametrize("precision", ["fp8", "int4"])
+def test_resolve_rejects_float8_scales_on_mps(precision: str) -> None:
+    """MPS has no float8 casts; fp8, and int4 with its float8 scales, fail fast."""
+    arch = _FakeArchitecture(("auto", "int8", "fp8", "int4"))
     with pytest.raises(ValueError, match="not supported on MPS"):
         _resolve_kv_cache_precision(
-            "fp8", architecture=arch, device=torch.device("mps")
+            precision, architecture=arch, device=torch.device("mps")
         )
 
 

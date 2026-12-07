@@ -1158,15 +1158,17 @@ def _resolve_kv_cache_precision(
     """Resolve the KV cache dtype against ``architecture`` and ``device``.
 
     Raises:
-        ValueError: If ``"fp8"`` is requested on MPS, which has no float8
-            casts, or if ``architecture`` does not support the requested
-            precision. Rejected here, before any fitting work starts; the rest of
-            the fp8 path can then assume a capable device.
+        ValueError: If ``"fp8"`` or ``"int4"`` (whose scales are float8) is
+            requested on MPS, which has no float8 casts, or if ``architecture``
+            does not support the requested precision. Rejected here, before any
+            fitting work starts; the rest of the fp8 and int4 paths can then assume
+            a capable device.
     """
-    if kv_cache_precision == "fp8" and device.type == "mps":
+    if kv_cache_precision in ("fp8", "int4") and device.type == "mps":
         raise ValueError(
-            "kv_cache_precision='fp8' is not supported on MPS: PyTorch cannot "
-            "cast to float8 dtypes there. Use 'int8' (the default) or 'auto'."
+            f"kv_cache_precision={kv_cache_precision!r} is not supported on MPS: "
+            "PyTorch cannot cast to float8 dtypes there. Use 'int8' (the default) "
+            "or 'auto'."
         )
     supported = architecture.get_supported_kv_cache_precisions()
     if kv_cache_precision is None:
