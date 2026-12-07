@@ -1157,10 +1157,15 @@ def _resolve_kv_cache_precision(
 ) -> KVCachePrecision:
     """Resolve the KV cache dtype against ``architecture`` and ``device``.
 
+    ``"adaptive"`` on an architecture that does not support it resolves to the
+    architecture's default, as ``None`` does: it asks for whatever grid the
+    attention ran on, and such an architecture has none to keep.
+
     Raises:
         ValueError: If ``"fp8"`` or ``"int4"`` (whose scales are float8) is
             requested on MPS, which has no float8 casts, or if ``architecture``
-            does not support the requested precision. Rejected here, before any
+            does not support the requested precision (other than ``"adaptive"``).
+            Rejected here, before any
             fitting work starts; the rest of the fp8 and int4 paths can then assume
             a capable device.
     """
@@ -1171,7 +1176,9 @@ def _resolve_kv_cache_precision(
             "or 'auto'."
         )
     supported = architecture.get_supported_kv_cache_precisions()
-    if kv_cache_precision is None:
+    if kv_cache_precision is None or (
+        kv_cache_precision == "adaptive" and "adaptive" not in supported
+    ):
         return "int8" if "int8" in supported else "auto"
     if kv_cache_precision not in supported:
         raise ValueError(

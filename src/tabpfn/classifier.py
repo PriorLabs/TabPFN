@@ -582,9 +582,9 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 `"auto"` keeps the computed dtype; `"adaptive"` stores the cache
                 on the grid an attention backend already rounded the keys and
                 values to (one that declares `kv_grid_dtype` and took the call),
-                and as `"int8"` otherwise. Requesting a
-                precision the architecture does not support raises a
-                `ValueError`.
+                and as `"int8"` otherwise; on an architecture without it, as
+                `None`. Requesting another precision the architecture does not
+                support raises a `ValueError`.
 
             kv_cache_on_host:
                 Only relevant when `fit_mode="fit_with_cache"`. Whether the
