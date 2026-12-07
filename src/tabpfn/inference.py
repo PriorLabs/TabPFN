@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import dataclasses
 import time
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import copy, deepcopy
 from functools import partial
 from inspect import Parameter, signature
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 from typing_extensions import override
 
 import joblib
@@ -33,6 +34,7 @@ from tabpfn.memory import should_save_peak_mem
 from tabpfn.parallel_execute import parallel_execute
 from tabpfn.preprocessing.datamodel import FeatureModality
 from tabpfn.preprocessing.pipeline_interface import SharedColumnsTable
+from tabpfn.preprocessing.torch.member_rows import MemberRows, MemberRowSource
 from tabpfn.settings import settings
 from tabpfn.utils import as_tensor_to_read, get_autocast_context
 
@@ -92,15 +94,20 @@ def _forward_parameters(model: torch.nn.Module) -> Mapping[str, Parameter]:
 
 
 def _model_forward_kwargs(
-    model: Architecture, task_type: str, estimator_ids: list[int]
-) -> dict[str, str | list[int]]:
+    model: Architecture,
+    task_type: str,
+    estimator_ids: list[int],
+    additional_model_input: Any,
+) -> dict[str, Any]:
     """Return the metadata arguments accepted by the architecture."""
     parameters = _forward_parameters(model)
-    kwargs: dict[str, str | list[int]] = {}
+    kwargs: dict[str, Any] = {}
     if "task_type" in parameters:
         kwargs["task_type"] = task_type
     if "estimator_ids" in parameters:
         kwargs["estimator_ids"] = estimator_ids
+    if additional_model_input is not None:
+        kwargs["additional_input"] = additional_model_input
     return kwargs
 
 
@@ -191,6 +198,49 @@ def _prepare_member_inputs(
         # A step may compute and return float32 under a lower precision.
         X = X.type(force_inference_dtype)
     return X, y, feature_schema.indices_for(FeatureModality.CATEGORICAL)
+
+
+def _member_rows(
+    member: TabPFNEnsembleMember,
+    X_test: torch.Tensor | np.ndarray | SharedColumnsTable,
+    device: torch.device,
+    force_inference_dtype: torch.dtype | None,
+    model: torch.nn.Module,
+) -> tuple[MemberRows, torch.Tensor, list[int]] | None:
+    """A member's model input to read one block at a time, its targets and its
+    categorical indices, for a model that reads row sources from host memory.
+
+    Returns None if the input must be built whole:
+
+    - the model reads no row source,
+    - the inference dtype is forced to a dtype other than float32,
+    - the input goes to the device, or
+    - a step of the member's GPU preprocessing reads whole rows.
+    """
+    if (
+        not getattr(model, "reads_row_sources", False)
+        or force_inference_dtype not in (None, torch.float32)
+        or _model_input_device(
+            model, device, member.X_train, X_test, force_inference_dtype
+        )
+        == device
+    ):
+        return None
+    rows = MemberRows.fit(
+        member.X_train, X_test, member.gpu_preprocessor, member.feature_schema, device
+    )
+    if rows is None:
+        warnings.warn(
+            "A step of the member's GPU preprocessing reads whole rows, so the "
+            "member's model input is built whole in host memory.",
+            stacklevel=2,
+        )
+        return None
+    return (
+        rows,
+        torch.as_tensor(member.y_train, dtype=torch.float32, device=device),
+        rows.feature_schema.indices_for(FeatureModality.CATEGORICAL),
+    )
 
 
 def _cache_builds(
@@ -326,20 +376,25 @@ def _batch_member_inputs(
     """
     if len(xs) == 1:
         return xs[0], ys[0]
-    return (
-        torch.cat(list(xs), dim=1),
-        torch.cat([y.reshape(y.shape[0], -1) for y in ys], dim=1),
-    )
+    return torch.cat(list(xs), dim=1), _batch_targets(ys)
+
+
+def _batch_targets(ys: Sequence[torch.Tensor]) -> torch.Tensor:
+    """Batch the members' targets as `_batch_member_inputs` does."""
+    if len(ys) == 1:
+        return ys[0]
+    return torch.cat([y.reshape(y.shape[0], -1) for y in ys], dim=1)
 
 
 def _row_weight_kwargs(
     members: Sequence[TabPFNEnsembleMember],
     sample_weight_mode: str | None,
-    x: torch.Tensor,
+    device: torch.device,
+    dtype: torch.dtype,
 ) -> dict[str, torch.Tensor | str]:
     """The members' per-row weights as forward arguments, batched like their rows.
 
-    The weights take the device and dtype of `x`, the members' batched rows. Empty
+    The weights take the `device` and `dtype` of the members' batched rows. Empty
     when `fit` got no per-row weights, so the forward is the same call as for a
     model that takes none.
     """
@@ -349,7 +404,7 @@ def _row_weight_kwargs(
     for member in members:
         assert member.row_weights is not None
         row_weights.append(
-            torch.as_tensor(member.row_weights, device=x.device, dtype=x.dtype)
+            torch.as_tensor(member.row_weights, device=device, dtype=dtype)
         )
     return {
         "row_weights_NB2": torch.stack(row_weights, dim=1),
@@ -610,6 +665,7 @@ class InferenceEngineOnDemand(MultiDeviceInferenceEngine):
         force_inference_dtype: torch.dtype | None,
         save_peak_mem: MemorySavingMode,
         enable_torch_compile: bool = False,
+        model_caches: list[_PerDeviceModelCache] | None = None,
     ) -> None:
         """Initialize the on-demand inference engine.
 
@@ -625,10 +681,14 @@ class InferenceEngineOnDemand(MultiDeviceInferenceEngine):
             force_inference_dtype: The dtype to force inference to.
             save_peak_mem: Whether to save peak memory usage.
             enable_torch_compile: Enable the architecture's compiled regions.
+            model_caches: Per-device copies of `models` to use instead of creating
+                new ones. Engines given the same caches share one copy of the
+                weights on every device.
         """
         self.enable_torch_compile = enable_torch_compile
         super().__init__(
-            model_caches=[_PerDeviceModelCache(model) for model in models],
+            model_caches=model_caches
+            or [_PerDeviceModelCache(model) for model in models],
             save_peak_mem=save_peak_mem,
             dtype_byte_size=dtype_byte_size,
             force_inference_dtype=force_inference_dtype,
@@ -758,6 +818,7 @@ class InferenceEngineOnDemand(MultiDeviceInferenceEngine):
             save_peak_mem=save_peak_mem,
             task_type=task_type,
             sample_weight_mode=self.ensemble_preprocessor.sample_weight_mode,
+            additional_model_input=self.ensemble_preprocessor.additional_model_input,
         )
 
 
@@ -854,6 +915,7 @@ class InferenceEngineBatchedNoPreprocessing(SingleDeviceInferenceEngine):
                     model,
                     task_type,
                     [config.estimator_id for config in self.ensemble_configs[i]],
+                    additional_model_input=None,
                 )
                 with (
                     get_autocast_context(device, enabled=autocast),
@@ -922,6 +984,7 @@ class InferenceEngineCachePreprocessing(MultiDeviceInferenceEngine):
         inference_mode: bool,
         no_preprocessing: bool = False,
         enable_torch_compile: bool = False,
+        model_caches: list[_PerDeviceModelCache] | None = None,
     ) -> None:
         """Initialize the cache preprocessing inference engine.
 
@@ -937,6 +1000,9 @@ class InferenceEngineCachePreprocessing(MultiDeviceInferenceEngine):
             force_inference_dtype: The dtype to force inference to.
             save_peak_mem: Whether to save peak memory usage.
             enable_torch_compile: Enable the architecture's compiled regions.
+            model_caches: Per-device copies of `models` to use instead of creating
+                new ones. Engines given the same caches share one copy of the
+                weights on every device.
             inference_mode: Whether to use torch.inference mode
                 (this is quicker but disables backpropagation)
             no_preprocessing: If True, skip preprocessing on test data.
@@ -944,7 +1010,8 @@ class InferenceEngineCachePreprocessing(MultiDeviceInferenceEngine):
         """
         self.enable_torch_compile = enable_torch_compile
         super().__init__(
-            model_caches=[_PerDeviceModelCache(model) for model in models],
+            model_caches=model_caches
+            or [_PerDeviceModelCache(model) for model in models],
             save_peak_mem=save_peak_mem,
             dtype_byte_size=dtype_byte_size,
             force_inference_dtype=force_inference_dtype,
@@ -1074,6 +1141,7 @@ class InferenceEngineCachePreprocessing(MultiDeviceInferenceEngine):
             save_peak_mem=save_peak_mem,
             task_type=task_type,
             sample_weight_mode=self.ensemble_preprocessor.sample_weight_mode,
+            additional_model_input=self.ensemble_preprocessor.additional_model_input,
         )
 
     @override
@@ -1156,6 +1224,7 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
         kv_cache_precision: KVCachePrecision | None = None,
         kv_cache_on_host: bool | None = None,
         enable_torch_compile: bool = False,
+        model_caches: list[_PerDeviceModelCache] | None = None,
     ) -> None:
         """Initialize the explicit KV cache inference engine.
 
@@ -1175,6 +1244,9 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
             force_inference_dtype: The dtype to force inference to.
             save_peak_mem: Whether to save peak memory usage.
             enable_torch_compile: Enable the architecture's compiled regions.
+            model_caches: Per-device copies of `models` to use instead of creating
+                new ones. Engines given the same caches share one copy of the
+                weights on every device.
             autocast: Whether to use torch.autocast during cache build.
             task_type: The task type, e.g. "multiclass" or "regression". Needed
                 at build time because the cached activations are task-specific,
@@ -1200,7 +1272,8 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
         """
         self.enable_torch_compile = enable_torch_compile
         super().__init__(
-            model_caches=[_PerDeviceModelCache(model) for model in models],
+            model_caches=model_caches
+            or [_PerDeviceModelCache(model) for model in models],
             save_peak_mem=save_peak_mem,
             dtype_byte_size=dtype_byte_size,
             force_inference_dtype=force_inference_dtype,
@@ -1456,6 +1529,7 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
                 model,
                 self.task_type,
                 [read[i].config.estimator_id for i in positions],
+                self.ensemble_preprocessor.additional_model_input,
             )
             # Nothing reads this forward's input after it.
             x, x_kwargs = _model_input_arguments(X, device, given_up_to=model)
@@ -1475,7 +1549,8 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
                     **_row_weight_kwargs(
                         [read[i] for i in positions],
                         self.ensemble_preprocessor.sample_weight_mode,
-                        X,
+                        X.device,
+                        X.dtype,
                     ),
                 )
             assert cache is not None
@@ -1668,10 +1743,13 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
             else None,
         )
         kwargs = _model_forward_kwargs(
-            model, task_type, [member.config.estimator_id for member in members]
+            model,
+            task_type,
+            [member.config.estimator_id for member in members],
+            self.ensemble_preprocessor.additional_model_input,
         )
         row_weight_kwargs = _row_weight_kwargs(
-            members, self.ensemble_preprocessor.sample_weight_mode, X
+            members, self.ensemble_preprocessor.sample_weight_mode, X.device, X.dtype
         )
 
         cache_on_device = self.kv_caches[cache_index].to(device)
@@ -1791,6 +1869,7 @@ def _call_model_on_members(  # noqa: PLR0913
     save_peak_mem: bool,
     task_type: str,
     sample_weight_mode: str | None,
+    additional_model_input: Any,
 ) -> _MemberOutputs:
     """Forward the members, which share a model, from their train and test rows.
 
@@ -1799,10 +1878,15 @@ def _call_model_on_members(  # noqa: PLR0913
     ``members`` it holds.
     """
     model = model_caches[members[0].config._model_index].get(device)
-    prepared: list[tuple[torch.Tensor, torch.Tensor, list[int]]] = []
+    prepared: list[tuple[torch.Tensor | MemberRows, torch.Tensor, list[int]]] = []
     for member, X_test in zip(members, X_tests, strict=True):
+        rows = _member_rows(member, X_test, device, force_inference_dtype, model)
         prepared.append(
-            _prepare_member_inputs(member, X_test, device, force_inference_dtype, model)
+            rows
+            if rows is not None
+            else _prepare_member_inputs(
+                member, X_test, device, force_inference_dtype, model
+            )
         )
     performance_options = dataclasses.replace(
         model.get_default_performance_options(),
@@ -1814,15 +1898,27 @@ def _call_model_on_members(  # noqa: PLR0913
     # GPU preprocessing may have changed the members' widths, so the group is
     # refined by the prepared shapes.
     outputs: _MemberOutputs = []
-    shapes = [tuple(X_full.shape) for X_full, _, _ in prepared]
+    shapes = [
+        (isinstance(X_full, MemberRows), tuple(X_full.shape))
+        for X_full, _, _ in prepared
+    ]
     for positions in _group_equal(shapes):
-        X, y = _batch_member_inputs(
-            [prepared[i][0] for i in positions], [prepared[i][1] for i in positions]
-        )
+        inputs = [prepared[i][0] for i in positions]
+        targets = [prepared[i][1] for i in positions]
+        if isinstance(inputs[0], MemberRows):
+            y = _batch_targets(targets)
+            x, x_kwargs = None, {"x_host": MemberRowSource(inputs)}
+            rows_device, rows_dtype = torch.device("cpu"), torch.float32
+        else:
+            X, y = _batch_member_inputs(inputs, targets)
+            x, x_kwargs = _model_input_arguments(X, device)
+            rows_device, rows_dtype = X.device, X.dtype
         kwargs = _model_forward_kwargs(
-            model, task_type, [members[i].config.estimator_id for i in positions]
+            model,
+            task_type,
+            [members[i].config.estimator_id for i in positions],
+            additional_model_input,
         )
-        x, x_kwargs = _model_input_arguments(X, device)
         with (
             get_autocast_context(device, enabled=autocast),
             torch.inference_mode(inference_mode),
@@ -1836,7 +1932,10 @@ def _call_model_on_members(  # noqa: PLR0913
                 **x_kwargs,
                 **kwargs,
                 **_row_weight_kwargs(
-                    [members[i] for i in positions], sample_weight_mode, X
+                    [members[i] for i in positions],
+                    sample_weight_mode,
+                    rows_device,
+                    rows_dtype,
                 ),
             )
         outputs.append((positions, output))

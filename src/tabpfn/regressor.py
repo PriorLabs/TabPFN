@@ -23,7 +23,7 @@ import logging
 import numbers
 import typing
 import warnings
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, overload
@@ -39,6 +39,7 @@ from sklearn.base import (
     clone,
 )
 from sklearn.pipeline import Pipeline
+from sklearn.utils.validation import check_consistent_length
 from tqdm.auto import tqdm
 
 from tabpfn.architectures import ARCHITECTURE_CONFIGS_UP_TO_V3_5
@@ -49,6 +50,7 @@ from tabpfn.architectures.shared.bar_distribution import (
 from tabpfn.base import (
     GROUPED_PRESET,
     ModelSpecs,
+    clean_predict_input,
     create_inference_engine,
     determine_precision,
     estimator_to_device,
@@ -62,6 +64,8 @@ from tabpfn.base import (
     resolved_n_estimators,
     resolved_softmax_temperature,
     transform_columns,
+    validate_additional_model_input,
+    validate_and_clean_fit_input,
 )
 from tabpfn.constants import (
     REGRESSION_CONSTANT_TARGET_BORDER_EPSILON,
@@ -76,6 +80,7 @@ from tabpfn.inference import (
     InferenceEngineBatchedNoPreprocessing,
     InferenceEngineExplicitKVCache,
     _maybe_run_gpu_preprocessing,
+    _PerDeviceModelCache,
 )
 from tabpfn.inference_tuning import (
     RegressorEvalMetrics,
@@ -85,6 +90,7 @@ from tabpfn.inference_tuning import (
     get_tuning_split_indices,
     resolve_tuning_config,
 )
+from tabpfn.misc._sklearn_compat import check_array
 from tabpfn.model_loading import (
     ModelSource,
     load_fitted_tabpfn_model,
@@ -97,10 +103,9 @@ from tabpfn.preprocessing import (
     PreprocessorConfig,
     RegressorEnsembleConfig,
     SampleSubsamplingMethod,
-    clean_data,
     generate_regression_ensemble_configs,
 )
-from tabpfn.preprocessing.clean import clean_data_transform, may_overwrite_fit_input
+from tabpfn.preprocessing.clean import overwrite_fit_input
 from tabpfn.preprocessing.datamodel import Feature, FeatureModality, FeatureSchema
 from tabpfn.preprocessing.datetimes import DateTransformer
 from tabpfn.preprocessing.ensemble import (
@@ -110,10 +115,8 @@ from tabpfn.preprocessing.ensemble import (
 from tabpfn.preprocessing.group_aggregates import GroupAggregator, pool_rows
 from tabpfn.preprocessing.group_ids import (
     GroupIdEncoder,
-    as_group_feature,
     reject_group_col,
 )
-from tabpfn.preprocessing.modality_detection import detect_feature_modalities
 from tabpfn.preprocessing.row_weights import (
     resolve_sample_weight_mode,
     tuning_metric_row_weights,
@@ -139,9 +142,8 @@ from tabpfn.utils import (
 )
 from tabpfn.validation import (
     check_input_shape_matches,
-    ensure_compatible_fit_inputs,
-    ensure_compatible_predict_input_sklearn,
     extract_input_shape,
+    has_several_targets,
     validate_dataset_size,
 )
 
@@ -160,7 +162,9 @@ if TYPE_CHECKING:
     from tabpfn.constants import MemorySavingMode, XType, YType
     from tabpfn.inference import InferenceEngine
     from tabpfn.inference_config import InferenceConfig
+    from tabpfn.preprocessing.clean import ColumnRangeEncoders
     from tabpfn.preprocessing.row_weights import SampleWeightMode
+    from tabpfn.preprocessing.source_decisions import SourceDecisions
     from tabpfn.preprocessing.steps.preprocessing_helpers import (
         OrderPreservingColumnTransformer,
     )
@@ -190,14 +194,16 @@ REGRESSION_PRESETS: dict[str, dict[str, Any]] = {
     "zero_inflated": {
         "REGRESSION_Y_PREPROCESS_TRANSFORMS": ("log_fixed_atom",),
         "REGRESSION_READOUT": "nonnegative_and_capped",
+        "REGRESSION_TARGET_SIGN_FLIP": False,
+        "AVERAGE_BEFORE_SOFTMAX": False,
     },
     "grouped": GROUPED_PRESET,
 }
 """The named bundles of `inference_config` values that `presets` selects."""
 
 ZERO_INFLATED_INFERENCE_CONFIG_UP_TO_V3_5: dict[str, Any] = {
+    **REGRESSION_PRESETS["zero_inflated"],
     "REGRESSION_Y_PREPROCESS_TRANSFORMS": ("log_quantile_gap",),
-    "REGRESSION_READOUT": "nonnegative_and_capped",
 }
 """What the "zero_inflated" preset sets on the models up to TabPFN-3.5."""
 
@@ -308,8 +314,21 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
     """The inferred feature schema. This contains the feature modalities per column,
     using heuristics and user-provided indices for categorical features."""
 
-    n_outputs_: Literal[1]  # We only support single output
-    """The number of outputs the model supports. Only 1 for now"""
+    n_outputs_: int
+    """The number of targets seen during `fit()`."""
+
+    target_estimators_: list[TabPFNRegressor] | None = None
+    """The per-target regressors after a fit on several targets, else `None`.
+
+    They hold each target's fitted state and share this regressor's model. Read
+    them, but do not refit or move them on their own. Fitted attributes that
+    belong to one target, such as `raw_space_bardist_`, `y_train_mean_` or
+    `executor_`, are set on `target_estimators_[k]`, not on this regressor.
+    """
+
+    _model_caches: list[_PerDeviceModelCache] | None = None
+    """Per-device model copies to use instead of creating new ones. Set on the
+    per-target regressors, so that they share one copy of the weights per device."""
 
     znorm_space_bardist_: FullSupportBarDistribution
     """The bar distribution of the target variable, used by the model.
@@ -329,8 +348,9 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
     executor_: InferenceEngine
     """The inference engine used to make predictions."""
 
-    ordinal_encoder_: OrderPreservingColumnTransformer
-    """The column transformer used to preprocess categorical data to be numeric."""
+    ordinal_encoder_: OrderPreservingColumnTransformer | ColumnRangeEncoders
+    """The fitted cleaning that makes categorical data numeric.
+    `clean_data_transform` applies it to predict input."""
 
     date_transformer_: DateTransformer
     """The transformer that converted every temporal column before validation."""
@@ -697,6 +717,11 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                     much higher inference time). Likewise, for scikit-learn, consider
                     passing `USE_SKLEARN_16_DECIMAL_PRECISION=True` as kwarg.
 
+                    For TabPFN-3 and older models, disabling fingerprint features can
+                    improve reproduciblity between hardware versions
+                    (`inference_config={"FINGERPRINT_FEATURE": False}`).
+                    However, this can harm accuracy and calibration.
+
             n_jobs:
                 Deprecated, use `n_preprocessing_jobs` instead.
                 This parameter never had any effect.
@@ -734,9 +759,11 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 - `"zero_inflated"`: for nonnegative targets with many exact zeros,
                   such as claim amounts or demand. It sets
                   `REGRESSION_Y_PREPROCESS_TRANSFORMS` to `("log_fixed_atom",)`
-                  and `REGRESSION_READOUT` to `"nonnegative_and_capped"`. On the
-                  models up to TabPFN-3.5 it sets `log_quantile_gap` as the y
-                  transform.
+                  and `REGRESSION_READOUT` to `"nonnegative_and_capped"`, and
+                  turns off `REGRESSION_TARGET_SIGN_FLIP` and
+                  `AVERAGE_BEFORE_SOFTMAX`. On the models up to TabPFN-3.5 it sets
+                  `log_quantile_gap` as the y transform. An
+                  `average_before_softmax` argument wins over the preset.
                 - `"grouped"`: for `group_col` data, no effect without it. It sets
                   `APPEND_GROUP_AGGREGATES=True` and
                   `POOL_GROUP_PREDICTIONS="mean"`. Both are computed over the rows
@@ -954,11 +981,13 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
     def _more_tags(self) -> dict[str, Any]:
         return {
             "allow_nan": True,
+            "multioutput": True,
         }
 
     def __sklearn_tags__(self) -> Tags:
         tags = super().__sklearn_tags__()
         tags.input_tags.allow_nan = True
+        tags.target_tags.multi_output = True
         tags.estimator_type = self.estimator_type
         return tags
 
@@ -975,7 +1004,9 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 self.presets,
                 self.inference_config,
                 self.configs_,
+                average_before_softmax=self.average_before_softmax,
             )
+            self.average_before_softmax_ = self.inference_config_.AVERAGE_BEFORE_SOFTMAX
         return byte_size
 
     def _rebuild_raw_space_bardist(self) -> None:
@@ -994,7 +1025,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             borders.device,
         )
 
-    def _build_ensemble_preprocessor_and_executor(
+    def _build_ensemble_preprocessor_and_executor(  # noqa: PLR0913
         self,
         *,
         X: Any,
@@ -1006,6 +1037,8 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         inference_mode: bool,
         row_weights: np.ndarray | None,
         sample_weight_mode: SampleWeightMode | None,
+        additional_model_input: Any,
+        source_decisions: SourceDecisions | None,
     ) -> None:
         """Build ``self.ensemble_preprocessor_`` and ``self.executor_``.
 
@@ -1040,6 +1073,8 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             task_type=self.estimator_type,
             row_weights=row_weights,
             sample_weight_mode=sample_weight_mode,
+            additional_model_input=additional_model_input,
+            source_decisions=source_decisions,
         )
         self.executor_ = create_inference_engine(
             fit_mode=self.fit_mode,
@@ -1058,6 +1093,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             kv_cache_precision=self.kv_cache_precision,
             kv_cache_on_host=self.kv_cache_on_host,
             inference_mode=inference_mode,
+            model_caches=self._model_caches,
         )
 
     def _resolve_row_weights(
@@ -1163,6 +1199,31 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
     ]:
         """Prepare ensemble configs and validate X, y for one dataset/chunk.
 
+        The table is float64: the caller gets no decisions to pass to the ensemble.
+        """
+        ensemble_configs, X, y, bardist, _ = (
+            self._initialize_dataset_preprocessing_with_decisions(
+                X=X, y=y, random_state=random_state, may_cast_to_float32=False
+            )
+        )
+        return ensemble_configs, X, y, bardist
+
+    def _initialize_dataset_preprocessing_with_decisions(
+        self,
+        X: XType,
+        y: YType,
+        random_state: int | np.random.Generator,
+        *,
+        may_cast_to_float32: bool,
+    ) -> tuple[
+        list[RegressorEnsembleConfig],
+        np.ndarray,
+        np.ndarray,
+        FullSupportBarDistribution,
+        SourceDecisions | None,
+    ]:
+        """Prepare ensemble configs and validate X, y for one dataset/chunk.
+
         Handle the preprocessing of the input (X and y). We also return the
         BarDistribution here, since it is vital for computing the standardized
         target variable in the DatasetCollectionWithPreprocessing class.
@@ -1205,45 +1266,23 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         if feature_names is not None:
             feature_names = [*feature_names, *self.group_aggregator_.names_]
 
-        X, y, _ = ensure_compatible_fit_inputs(
-            X,
-            y,
-            estimator=self,
-            max_num_samples=self.inference_config_.MAX_NUMBER_OF_SAMPLES,
-            max_num_features=self.inference_config_.MAX_NUMBER_OF_FEATURES,
-            max_cpu_samples=self.inference_config_.MAX_CPU_SAMPLES,
-            ignore_pretraining_limits=self.ignore_pretraining_limits,
-            ensure_y_numeric=True,
-            devices=self.devices_,
+        self.group_feature_index_ = self.group_encoder_.feature_index(feature_names)
+        X, y, _, feature_schema, ordinal_encoder, decisions = (
+            validate_and_clean_fit_input(
+                self,
+                X,
+                y,
+                X_given=X_given,
+                feature_names=feature_names,
+                categorical_indices=categorical_indices,
+                group_feature_index=self.group_feature_index_,
+                ensure_y_numeric=True,
+                random_state=random_state,
+                may_cast_to_float32=may_cast_to_float32,
+            )
         )
         # Set class variables for sklearn compatibility
         self.n_train_samples_ = len(X)
-
-        feature_schema = detect_feature_modalities(
-            X=X,
-            feature_names=feature_names,
-            provided_categorical_indices=categorical_indices,
-            min_samples_for_inference=self.inference_config_.MIN_NUMBER_SAMPLES_FOR_CATEGORICAL_INFERENCE,
-            max_unique_for_category=self.inference_config_.MAX_UNIQUE_FOR_CATEGORICAL_FEATURES,
-            min_unique_for_numerical=self.inference_config_.MIN_UNIQUE_FOR_NUMERICAL_FEATURES,
-            min_cardinality_for_text=self.inference_config_.MIN_CARDINALITY_FOR_TEXT,
-        )
-        # Numerical through cleaning, so neither the ordinal encoder nor the
-        # constant-column restore rewrites an unseen group's NaN; categorical
-        # after it, whatever the number of groups.
-        self.group_feature_index_ = self.group_encoder_.feature_index(feature_names)
-        feature_schema = as_group_feature(
-            feature_schema, self.group_feature_index_, FeatureModality.NUMERICAL
-        )
-        X, ordinal_encoder, feature_schema = clean_data(
-            X=X,
-            feature_schema=feature_schema,
-            passthrough_inf=self.get_inference_config().PASSTHROUGH_INF,
-            overwrite_input=may_overwrite_fit_input(X, X_given),
-        )
-        feature_schema = as_group_feature(
-            feature_schema, self.group_feature_index_, FeatureModality.CATEGORICAL
-        )
         self.inferred_feature_schema_ = feature_schema
         self.ordinal_encoder_ = ordinal_encoder
         self.date_transformer_ = date_transformer
@@ -1340,7 +1379,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
 
         assert len(ensemble_configs) == self.n_estimators_
 
-        return ensemble_configs, X, y, self.znorm_space_bardist_
+        return ensemble_configs, X, y, self.znorm_space_bardist_, decisions
 
     def _compute_downsample_correction(self, *, y_raw: np.ndarray) -> None:
         """Set `downsample_correction_log_weights_` from the fitted row sampler.
@@ -1495,6 +1534,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             ),
         )
 
+        self._set_single_target()
         return self
 
     def fit_with_differentiable_input(self, X: torch.Tensor, y: torch.Tensor) -> Self:
@@ -1512,6 +1552,11 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         Returns:
             self
         """
+        if has_several_targets(y):
+            raise NotImplementedError(
+                "fit_with_differentiable_input takes one target. Use fit() for "
+                "several targets."
+            )
         if self.fit_mode != "fit_preprocessors":
             logging.warning(
                 "The model was not in 'fit_preprocessors' mode. "
@@ -1522,7 +1567,11 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
 
         static_seed, rng = infer_random_state(self.random_state)
 
-        is_first_fit_call = not hasattr(self, "models_")
+        # A fit on several targets leaves no ensemble configs on this regressor to
+        # reuse, so the next differentiable fit starts from scratch.
+        is_first_fit_call = (
+            not hasattr(self, "models_") or self.target_estimators_ is not None
+        )
         if is_first_fit_call:
             byte_size = self._initialize_model_variables()
             ensemble_configs, X = self._initialize_for_differentiable_input(
@@ -1597,6 +1646,8 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             inference_mode=False,
             row_weights=None,
             sample_weight_mode=None,
+            additional_model_input=None,
+            source_decisions=None,
         )
         # `y` is z-normalized by now; histogramming on the raw-space borders
         # needs the original target values.
@@ -1604,6 +1655,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             y_raw=y_float.detach().cpu().float().numpy()
         )
 
+        self._set_single_target()
         return self
 
     @config_context(transform_output="default")  # type: ignore
@@ -1613,12 +1665,20 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         y: YType,
         sample_weight: npt.ArrayLike | None = None,
         label_reliability: npt.ArrayLike | None = None,
+        additional_model_input: Any = None,
     ) -> Self:
         """Fit the model.
 
         Args:
             X: The input data.
-            y: The target variable.
+            y: The target variable, of shape `(n_samples,)`, or
+                `(n_samples, n_targets)` for several targets. With several
+                targets, one regressor is fitted per target column (available as
+                `target_estimators_`); they share one set of model weights, and
+                `predict` returns one column per target. Each target still keeps
+                its own fitted state, such as the preprocessed training data and,
+                with `fit_mode="fit_with_cache"`, its own KV cache, so that
+                memory grows with the number of targets.
             sample_weight: Experimental. One non-negative weight per training row,
                 roughly saying how many rows it stands for. Only relative values
                 matter: scaling every weight changes nothing, and a weight of 2
@@ -1629,6 +1689,9 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 how much to trust that row's target, from 1 (known to be right)
                 to 0 (carries no information). Raises unless the model
                 supports `SAMPLE_WEIGHT_MODE="learned"`.
+            additional_model_input: Experimental. Additional input the model can
+                use if its architecture supports it, passed unchanged. Raises
+                if the architecture does not, or with `tuning_config`.
 
         With `tuning_config`, each tuning fold is fit with the weights of its
         rows, and a holdout row counts in the tuned metric in proportion to
@@ -1637,6 +1700,20 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         Returns:
             self
         """
+        if self.differentiable_input:
+            raise ValueError(
+                "differentiable_input=True requires fit_with_differentiable_input "
+                "with torch tensor X and y, not fit()."
+            )
+        if has_several_targets(y):
+            return self._fit_multi_target(
+                X,
+                y,
+                sample_weight=sample_weight,
+                label_reliability=label_reliability,
+                additional_model_input=additional_model_input,
+            )
+
         # Validate eval_metric here instead of in __init__ as per sklearn convention
         self.eval_metric_ = _validate_eval_metric(self.eval_metric)
         # Set here as well as in `_maybe_tune_on_holdout` below, so that the
@@ -1645,12 +1722,6 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         self.ensemble_softmax_temperature_ = 1.0
         self.mean_calibration_scale_ = 1.0
         self.downsample_correction_log_weights_ = None
-
-        if self.differentiable_input:
-            raise ValueError(
-                "differentiable_input=True requires fit_with_differentiable_input "
-                "with torch tensor X and y, not fit()."
-            )
 
         if self.fit_mode == "batched":
             logging.warning(
@@ -1662,8 +1733,10 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
 
         static_seed, _ = infer_random_state(self.random_state)
         byte_size = self._initialize_model_variables()
-        ensemble_configs, X, y, znorm_space_bardist = (
-            self._initialize_dataset_preprocessing(X=X, y=y, random_state=static_seed)
+        ensemble_configs, X, y, znorm_space_bardist, source_decisions = (
+            self._initialize_dataset_preprocessing_with_decisions(
+                X=X, y=y, random_state=static_seed, may_cast_to_float32=True
+            )
         )
         self.znorm_space_bardist_ = znorm_space_bardist
         self.ensemble_configs_ = ensemble_configs
@@ -1676,6 +1749,8 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         row_weights, sample_weight_mode = self._resolve_row_weights(
             sample_weight, label_reliability, n_samples=len(y)
         )
+        if additional_model_input is not None:
+            validate_additional_model_input(self.models_, self.tuning_config)
 
         assert len(ensemble_configs) == self.n_estimators_
 
@@ -1698,6 +1773,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 )
             )
             # No need to create an inference engine for a constant prediction
+            self._set_single_target()
             return self
 
         transforms = self.inference_config_.REGRESSION_Y_PREPROCESS_TRANSFORMS
@@ -1726,10 +1802,118 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             inference_mode=True,
             row_weights=row_weights,
             sample_weight_mode=sample_weight_mode,
+            additional_model_input=additional_model_input,
+            source_decisions=source_decisions,
         )
         self._compute_downsample_correction(y_raw=y_raw)
 
+        self._set_single_target()
         return self
+
+    def _fit_multi_target(
+        self,
+        X: XType,
+        y: YType,
+        *,
+        sample_weight: npt.ArrayLike | None,
+        label_reliability: npt.ArrayLike | None,
+        additional_model_input: Any,
+    ) -> Self:
+        """Fit one regressor per target column, all sharing one set of weights.
+
+        Each target is fitted exactly like a single-target `fit`, with its own
+        standardization, target transform and bar distribution. This regressor
+        loads the model once and holds it. Every per-target regressor gets it by
+        reference, along with its copies on each device.
+        """
+        # The per-target fits check `X`; check all of `y` before loading the model.
+        try:
+            y = check_array(y, dtype="numeric", ensure_all_finite=True, input_name="y")
+            check_consistent_length(X, y)
+        except ValueError as e:
+            raise TabPFNValidationError(str(e)) from e
+        # Load the model into a fresh regressor and change this one only once every
+        # target has fitted, so that a failed fit leaves any earlier fit usable.
+        params = self.get_params(deep=False)
+        loaded = type(self)(**params)
+        loaded._initialize_model_variables()
+        params["model_path"] = [
+            ModelSpecs(
+                model=model,
+                architecture_config=config,
+                inference_config=loaded.inference_config_,
+                norm_criterion=loaded.znorm_space_bardist_,
+            )
+            for model, config in zip(loaded.models_, loaded.configs_, strict=True)
+        ]
+        model_caches = [_PerDeviceModelCache(model) for model in loaded.models_]
+        target_estimators = []
+        # Every target is fitted on the same `X`, so no fit may write into it, even
+        # inside the caller's `overwrite_fit_input()`.
+        with overwrite_fit_input(enabled=False):
+            for y_k in y.T:
+                estimator = type(self)(**params)
+                estimator._model_caches = model_caches
+                target_estimators.append(
+                    estimator.fit(
+                        X,
+                        y_k,
+                        sample_weight=sample_weight,
+                        label_reliability=label_reliability,
+                        additional_model_input=additional_model_input,
+                    )
+                )
+        # Only the model and the per-target regressors live on this regressor, so
+        # nothing an earlier single-target fit set may stay behind.
+        for name in [n for n in vars(self) if n.endswith("_") and n[0] != "_"]:
+            delattr(self, name)
+        for name, value in vars(loaded).items():
+            if name.endswith("_") and name[0] != "_":
+                setattr(self, name, value)
+        self.target_estimators_ = target_estimators
+        self.n_outputs_ = y.shape[1]
+        self.feature_names_in_, self.n_features_in_ = extract_input_shape(X)
+        return self
+
+    def _set_single_target(self) -> None:
+        """Leave the state of an earlier fit on several targets.
+
+        Every single-target fit calls this only once it has succeeded, so that a
+        rejected refit on one target leaves an earlier fit on several targets
+        usable.
+        """
+        self.target_estimators_ = None
+        self.n_outputs_ = 1
+
+    def _predict_multi_target(
+        self,
+        X: XType,
+        output_type: OutputType,
+        quantiles: list[float] | None,
+    ) -> RegressionResultType:
+        """Predict every target and stack the results along a target axis.
+
+        The targets run one after another. `predict_batched` instead runs several
+        datasets in one forward pass, but has no fitted state to predict from.
+        """
+        assert self.target_estimators_ is not None
+        if output_type == "full":
+            self._raise_if_multi_target(
+                'predict(output_type="full")',
+                "Call it on `target_estimators_[k]` for target k.",
+            )
+        outs: list[Any] = [
+            est.predict(X, output_type=output_type, quantiles=quantiles)
+            for est in self.target_estimators_
+        ]
+        return _join_outputs(outs, output_type, join=partial(np.stack, axis=1))
+
+    def _raise_if_multi_target(self, method: str, instead: str) -> None:
+        if self.target_estimators_ is not None:
+            raise NotImplementedError(
+                f"`{method}` is not supported for a regressor fitted on several "
+                f"targets. {instead}"
+            )
 
     @overload
     def predict(
@@ -1814,13 +1998,20 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         Returns:
             The prediction, which can be a numpy array, a list of arrays (for
             quantiles), or a dictionary with detailed outputs.
+
+            After a fit on several targets, arrays gain a target axis:
+            `(n_samples, n_targets)` for "mean", "median" and "mode", a list of
+            such arrays for "quantiles", and the same shapes inside the "main"
+            dict. "full" raises; call it on `target_estimators_[k]` for target k.
         """
         check_is_fitted(self)
+        if self.target_estimators_ is not None:
+            return self._predict_multi_target(X, output_type, quantiles)
 
         # TODO: Move these at some point to InferenceEngine
         check_input_shape_matches(X, estimator=self)
         X, groups = transform_columns(self, X)
-        X = ensure_compatible_predict_input_sklearn(X, self)
+        X = clean_predict_input(self, X)
 
         check_is_fitted(self)
 
@@ -1860,7 +2051,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         )
         if not use_blocks:
             logits = pool_rows(
-                self._compute_aggregated_logits(X),
+                self._aggregate_cleaned_logits(X),
                 groups,
                 logits=True,
                 geometric=self.inference_config_.POOL_GROUP_PREDICTIONS
@@ -1871,25 +2062,24 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         # Each test row only attends to the cached training context, and every
         # later step is per row, so blocks give the same result as one call.
         # Decoding each block keeps the [rows, n_buckets] tensors block-sized.
-        X_clean = self._clean_predict_input(X)
         parts: list[RegressionResultType] = []
         speed_metrics = self.executor_._speed_metrics
         forward_seconds = 0.0
         for start in tqdm(
-            range(0, X_clean.shape[0], block_rows),
+            range(0, X.shape[0], block_rows),
             desc="TabPFN inference",
             unit="block",
             disable=not self.show_progress_bar,
         ):
             logits = self._aggregate_cleaned_logits(
-                X_clean[start : start + block_rows], show_progress_bar=False
+                X[start : start + block_rows], show_progress_bar=False
             )
             parts.append(decode(logits))
             del logits
             # Each block overwrites the metric, so accumulate the per-block time.
             forward_seconds += speed_metrics.get("predict_model_forward_seconds", 0.0)
         speed_metrics["predict_model_forward_seconds"] = forward_seconds
-        return _concat_block_outputs(parts, output_type)
+        return _join_outputs(parts, output_type)
 
     def _truncate_above(self) -> float | None:
         """The largest training target for the "nonnegative_and_capped" readout, or
@@ -2130,9 +2320,6 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             # `softmax_temperature` correctly still applied.
             check_input_shape_matches(X_holdout_NhF, estimator=tuning_regressor)
             X_holdout_NhF, _ = transform_columns(tuning_regressor, X_holdout_NhF)
-            X_holdout_NhF = ensure_compatible_predict_input_sklearn(
-                X_holdout_NhF, tuning_regressor
-            )
             logits_NhB = tuning_regressor._compute_aggregated_logits(
                 X_holdout_NhF, apply_downsample_correction=False
             )
@@ -2175,15 +2362,12 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         (before or after the softmax, per `average_before_softmax` flat),
         and returned in log space.
 
-        Shared by `predict` and `_compute_holdout_validation_data`.
-
-        `X` must already have passed `ensure_compatible_predict_input_sklearn`;
-        the remaining dtype/NA preprocessing happens here. Constant-target
-        models have no executor and must be routed to
-        `_handle_constant_target` by the caller instead.
+        Used by `_compute_holdout_validation_data`. Constant-target models have no
+        executor and must be routed to `_handle_constant_target` by the caller
+        instead.
 
         Args:
-            X: The validated input data.
+            X: The input data, after `transform_columns`.
             apply_downsample_correction: Whether to add the majority-downsampling
                 correction. Temperature tuning passes `False` so it can compose
                 the fold's own correction with each candidate temperature.
@@ -2194,20 +2378,8 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             `ensemble_softmax_temperature_` applied.
         """
         return self._aggregate_cleaned_logits(
-            self._clean_predict_input(X),
+            clean_predict_input(self, X),
             apply_downsample_correction=apply_downsample_correction,
-        )
-
-    def _clean_predict_input(self, X: XType) -> np.ndarray:
-        """Apply the fit-time dtype fixing and ordinal encoding to predict input."""
-        cat_indices = self.inferred_feature_schema_.indices_for(
-            FeatureModality.CATEGORICAL
-        )
-        return clean_data_transform(
-            X,
-            cat_indices=cat_indices,
-            ord_encoder=getattr(self, "ordinal_encoder_", None),
-            passthrough_inf=self.get_inference_config().PASSTHROUGH_INF,
         )
 
     def _aggregate_cleaned_logits(
@@ -2217,7 +2389,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
         apply_downsample_correction: bool = True,
         show_progress_bar: bool | None = None,
     ) -> torch.Tensor:
-        """`_compute_aggregated_logits` for input `_clean_predict_input` returned.
+        """`_compute_aggregated_logits` for input `clean_predict_input` returned.
 
         Args:
             X: The cleaned input data.
@@ -2385,6 +2557,11 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             )
         if len(X_train_list) == 0:
             raise ValueError("Nothing to predict: empty dataset list.")
+        if any(has_several_targets(y) for y in y_train_list):
+            raise NotImplementedError(
+                "predict_batched takes one target per dataset. Pass each target "
+                "column as its own dataset."
+            )
 
         # `ensemble_softmax_temperature_` is calibrated per dataset on that
         # dataset's own holdout, so there is no single temperature to apply to a
@@ -2476,15 +2653,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             # categoricals and NaNs behave identically.
             check_input_shape_matches(X_test, estimator=worker)
             X_test, _ = transform_columns(worker, X_test)  # noqa: PLW2901
-            X_test = ensure_compatible_predict_input_sklearn(X_test, worker)  # noqa: PLW2901
-            X_test = clean_data_transform(  # noqa: PLW2901
-                X_test,
-                cat_indices=worker.inferred_feature_schema_.indices_for(
-                    FeatureModality.CATEGORICAL
-                ),
-                ord_encoder=getattr(worker, "ordinal_encoder_", None),
-                passthrough_inf=worker.inference_config_.PASSTHROUGH_INF,
-            )
+            X_test = clean_predict_input(worker, X_test)  # noqa: PLW2901
             members = worker.executor_.ensemble_members
             x_context, x_query, cat_indices = [], [], []
             y_context = [
@@ -2827,6 +2996,9 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 - Raw outputs from each estimator in the ensemble.
                 - Borders used for each estimator.
         """
+        self._raise_if_multi_target(
+            "forward", "Call it on `target_estimators_[k]` for target k."
+        )
         outputs: list[torch.Tensor] = []
         borders: list[np.ndarray] = []
 
@@ -2896,10 +3068,16 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             np.ndarray
                 The computed embeddings for each fitted estimator.
         """
+        self._raise_if_multi_target(
+            "get_embeddings", "Call it on `target_estimators_[k]` for target k."
+        )
         return get_embeddings(self, X, data_source)
 
     def save_fit_state(self, path: Path | str) -> None:
         """Save a fitted regressor, light wrapper around save_fitted_tabpfn_model."""
+        self._raise_if_multi_target(
+            "save_fit_state", "Pickle the regressor to persist it."
+        )
         save_fitted_tabpfn_model(self, path)
 
     @classmethod
@@ -2935,6 +3113,8 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
             during the first .fit() call.
         """
         estimator_to_device(self, device)
+        for est in self.target_estimators_ or []:
+            est.to(device)
         if hasattr(self, "znorm_space_bardist_"):
             self.znorm_space_bardist_.to(self.devices_[0])
         if hasattr(self, "raw_space_bardist_"):
@@ -2966,8 +3146,11 @@ def _apply_presets(
     presets: str | Sequence[str],
     user_config: dict | InferenceConfig | None,
     architecture_configs: Sequence[ArchitectureConfig],
+    *,
+    average_before_softmax: bool | Literal["auto"],
 ) -> InferenceConfig:
-    """`config` with the presets' values, except the keys `user_config` names.
+    """`config` with the presets' values, except the keys `user_config` names, and
+    `AVERAGE_BEFORE_SOFTMAX` if `average_before_softmax` is not "auto".
 
     On a model up to TabPFN-3.5, "zero_inflated" sets
     `ZERO_INFLATED_INFERENCE_CONFIG_UP_TO_V3_5` instead.
@@ -2979,6 +3162,8 @@ def _apply_presets(
             "zero_inflated": ZERO_INFLATED_INFERENCE_CONFIG_UP_TO_V3_5,
         }
     values = resolve_presets(presets, user_config, registry)
+    if average_before_softmax != "auto":
+        values.pop("AVERAGE_BEFORE_SOFTMAX", None)
     return dataclasses.replace(config, **values)
 
 
@@ -3075,27 +3260,34 @@ def _decode_logits(
     return main_outputs
 
 
-def _concat_block_outputs(
-    parts: list[RegressionResultType], output_type: OutputType
+def _join_outputs(
+    parts: list[RegressionResultType],
+    output_type: OutputType,
+    *,
+    join: Callable[[list[np.ndarray]], np.ndarray] = np.concatenate,
 ) -> RegressionResultType:
-    """Join the outputs `predict` decoded for consecutive blocks of test rows."""
+    """Join `predict` outputs array by array.
+
+    `join` defaults to concatenating the outputs of consecutive blocks of test
+    rows. Stacking along a new axis joins the outputs of several targets.
+    """
     if output_type in _OUTPUT_TYPES_BASIC:
-        return np.concatenate(typing.cast("list[np.ndarray]", parts))
+        return join(typing.cast("list[np.ndarray]", parts))
     if output_type == "quantiles":
         lists = typing.cast("list[list[np.ndarray]]", parts)
-        return [np.concatenate(per_q) for per_q in zip(*lists, strict=True)]
+        return [join(list(per_q)) for per_q in zip(*lists, strict=True)]
     if output_type == "main":
         dicts = typing.cast("list[MainOutputDict]", parts)
         return MainOutputDict(
-            mean=np.concatenate([d["mean"] for d in dicts]),
-            median=np.concatenate([d["median"] for d in dicts]),
-            mode=np.concatenate([d["mode"] for d in dicts]),
+            mean=join([d["mean"] for d in dicts]),
+            median=join([d["median"] for d in dicts]),
+            mode=join([d["mode"] for d in dicts]),
             quantiles=[
-                np.concatenate(per_q)
+                join(list(per_q))
                 for per_q in zip(*(d["quantiles"] for d in dicts), strict=True)
             ],
         )
-    raise ValueError(f"Cannot join block outputs of output_type={output_type!r}.")
+    raise ValueError(f"Cannot join outputs of output_type={output_type!r}.")
 
 
 def _logits_to_output(
