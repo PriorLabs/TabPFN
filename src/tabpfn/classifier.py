@@ -43,6 +43,7 @@ from tabpfn.base import (
     expand_dates_and_text,
     get_embeddings,
     initialize_model_variables_helper,
+    merge_inference_config_fields,
     reject_categoricals_for_differentiable_input,
     resolve_categorical_features_indices,
     resolve_presets,
@@ -643,6 +644,9 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                   as a whole, so any field not set on it takes a class default
                   rather than the value the checkpoint declares. Deprecated.
 
+                `set_params` also takes a single field as `inference_config__FIELD`,
+                e.g. to tune it with scikit-learn's `GridSearchCV`.
+
             presets:
                 Names of bundles of `inference_config` values, see
                 `CLASSIFICATION_PRESETS`. `None` uses the checkpoint's settings as
@@ -812,6 +816,21 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         if not hasattr(self, "inference_config_"):
             self._initialize_model_variables()
         return copy.deepcopy(self.inference_config_)
+
+    def set_params(self, **params: Any) -> Self:
+        """Set the parameters of this estimator.
+
+        In addition to the constructor arguments, a single field of
+        `inference_config` can be set as `inference_config__FIELD`, the name
+        scikit-learn uses for a part of a parameter, e.g. in the parameter grid of
+        `GridSearchCV`: `set_params(inference_config__POLYNOMIAL_FEATURES="all")`.
+        The field is merged into the `inference_config` dict, which keeps its other
+        keys.
+
+        Returns:
+            The estimator itself.
+        """
+        return super().set_params(**merge_inference_config_fields(self, params))
 
     # TODO: We can remove this from scikit-learn lower bound of 1.6
     def _more_tags(self) -> dict[str, Any]:
