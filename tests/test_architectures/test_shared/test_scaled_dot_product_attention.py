@@ -409,6 +409,11 @@ def test__torch_sdpa__mqa__packs_heads_into_query_rows(
     """With one shared K/V head, SDPA gets a single query head with all rows."""
     seq_q = 10
     shapes = _record_sdpa_calls(monkeypatch)
+    monkeypatch.setattr(
+        torch,
+        "_fused_sdp_choice",
+        lambda *_args, **_kwargs: SDPBackend.FLASH_ATTENTION.value,
+    )
     q = torch.empty(2, seq_q, 16, head_dim, device="cuda", dtype=dtype)
     k = torch.empty(2, 1_024, 1, head_dim, device="cuda", dtype=dtype)
     v = torch.empty(2, 1_024, 1, value_dim, device="cuda", dtype=dtype)
@@ -445,6 +450,7 @@ def test__torch_sdpa__packed_mqa__empty_query_preserves_value_width() -> None:
             "compiling",
             "rocm",
             "flash_override",
+            "cudnn",
         )
     ],
 )
@@ -469,6 +475,12 @@ def test__torch_sdpa__packing_not_applicable__keeps_query_heads(
             "current_flash_attention_impl",
             lambda: "FA4",
             raising=False,
+        )
+    if case == "cudnn":
+        monkeypatch.setattr(
+            torch,
+            "_fused_sdp_choice",
+            lambda *_args, **_kwargs: SDPBackend.CUDNN_ATTENTION.value,
         )
 
     with torch.set_grad_enabled(case == "grad"):

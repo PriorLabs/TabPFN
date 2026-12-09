@@ -157,6 +157,22 @@ def _has_active_flash_attention_override() -> bool:
     return current_impl is not None and current_impl() is not None
 
 
+def _sdpa_selects_cudnn(
+    q_BSHD: torch.Tensor,
+    k_BSJD: torch.Tensor,
+    v_BSJD: torch.Tensor,
+    backends: list[SDPBackend],
+) -> bool:
+    """Check whether SDPA would run cuDNN attention for these inputs."""
+    with sdpa_kernel(backends=backends):
+        choice = torch._fused_sdp_choice(
+            q_BSHD.permute(0, 2, 1, 3),
+            k_BSJD.permute(0, 2, 1, 3),
+            v_BSJD.permute(0, 2, 1, 3),
+        )
+    return choice == SDPBackend.CUDNN_ATTENTION.value
+
+
 def _torch_sdpa(
     q_BSHD: torch.Tensor,
     k_BSJD: torch.Tensor | None,
@@ -178,6 +194,8 @@ def _torch_sdpa(
     assert k_BSJD.dim() == 4, f"{msg} k:{tuple(k_BSJD.shape)}"
     assert v_BSJD.dim() == 4, f"{msg} v:{tuple(v_BSJD.shape)}"
 
+    backends = _backends_override if _backends_override is not None else _SDPA_BACKENDS
+
     original_query_shape = q_BSHD.shape
     pack_query_heads = (
         q_BSHD.device.type == "cuda"
@@ -192,7 +210,13 @@ def _torch_sdpa(
         # Short queries can leave some SDPA tiles empty. Since all heads share one
         # K/V head, folding the heads into the rows gives one longer query instead.
         batch, rows, heads, head_dim = original_query_shape
-        q_BSHD = q_BSHD.reshape(batch, rows * heads, 1, head_dim)
+        packed_q_BSHD = q_BSHD.reshape(batch, rows * heads, 1, head_dim)
+        # cuDNN gains little from packing and loses its decode kernel for single rows
+        pack_query_heads = not _sdpa_selects_cudnn(
+            packed_q_BSHD, k_BSJD, v_BSJD, backends
+        )
+        if pack_query_heads:
+            q_BSHD = packed_q_BSHD
 
     q_BHSD = q_BSHD.permute(0, 2, 1, 3)
     k_BJSD = k_BSJD.permute(0, 2, 1, 3)
@@ -217,8 +241,6 @@ def _torch_sdpa(
         keys = k_BJSD.repeat_interleave(repeat, dim=-3)
         values = v_BJSD.repeat_interleave(repeat, dim=-3)
         enable_gqa = {}
-
-    backends = _backends_override if _backends_override is not None else _SDPA_BACKENDS
 
     num_parallel_calls = q_BHSD.shape[:2].numel()
     if torch.compiler.is_compiling():
