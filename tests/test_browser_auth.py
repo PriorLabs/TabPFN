@@ -825,11 +825,16 @@ class TestTryBrowserLoginRouting:
 
 
 class _FakeMsvcrt:
-    """Deterministic stub for Windows ``msvcrt`` console functions."""
+    """Deterministic stub for Windows ``msvcrt`` console functions.
+
+    A key is either a single character or a ``(prefix, scan_code)`` tuple for a
+    special key. ``getwch`` returns the prefix first and keeps the scan code in
+    a pushback buffer that ``kbhit`` ignores, as the CRT does.
+    """
 
     def __init__(
         self,
-        keys: list[str],
+        keys: list[str | tuple[str, str]],
         *,
         on_empty_poll: object | None = None,
     ) -> None:
@@ -838,7 +843,6 @@ class _FakeMsvcrt:
         self._on_empty_poll = on_empty_poll
 
     def kbhit(self) -> bool:
-        # Real CRT kbhit() ignores getwch's scan-code pushback.
         if self._pushback is not None:
             return False
         if self._keys:
@@ -847,15 +851,29 @@ class _FakeMsvcrt:
             self._on_empty_poll()
         return bool(self._keys)
 
+    def next_key_is_special(self) -> bool:
+        return bool(self._keys) and isinstance(self._keys[0], tuple)
+
     def getwch(self) -> str:
         if self._pushback is not None:
             ch = self._pushback
             self._pushback = None
             return ch
-        ch = self._keys.pop(0)
-        if ch in ("\x00", "\xe0") and self._keys:
-            self._pushback = self._keys.pop(0)
-        return ch
+        assert self._keys, "getwch() would block on an empty console buffer"
+        key = self._keys.pop(0)
+        if isinstance(key, tuple):
+            key, self._pushback = key
+        return key
+
+
+def _install_fake_msvcrt(
+    monkeypatch: pytest.MonkeyPatch, fake_msvcrt: _FakeMsvcrt
+) -> None:
+    monkeypatch.setattr("tabpfn.browser_auth.sys.platform", "win32")
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(
+        "tabpfn.browser_auth._next_key_is_special", fake_msvcrt.next_key_is_special
+    )
 
 
 class TestPollForToken:
@@ -879,8 +897,7 @@ class TestPollForToken:
             auth_event.set()
 
         fake_msvcrt = _FakeMsvcrt([], on_empty_poll=complete_callback)
-        monkeypatch.setattr("tabpfn.browser_auth.sys.platform", "win32")
-        monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+        _install_fake_msvcrt(monkeypatch, fake_msvcrt)
 
         with patch(
             "tabpfn.browser_auth.select.select",
@@ -897,12 +914,27 @@ class TestPollForToken:
         poll = self._import_poll()
         auth_event = threading.Event()
         received: list[str | None] = [None]
-        # Empty Enter -> arrow key (\xe0 + H) -> 'ab' + Backspace + 'c' + Enter -> 'ac'
-        fake_msvcrt = _FakeMsvcrt(["\r", "\xe0", "H", "a", "b", "\x08", "c", "\r"])
-        monkeypatch.setattr("tabpfn.browser_auth.sys.platform", "win32")
-        monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+        # Empty Enter -> arrow keys (\xe0 + H, \x00 + K) -> 'ab' + Backspace + 'c'
+        # + Enter -> 'ac'
+        fake_msvcrt = _FakeMsvcrt(
+            ["\r", ("\xe0", "H"), ("\x00", "K"), "a", "b", "\x08", "c", "\r"]
+        )
+        _install_fake_msvcrt(monkeypatch, fake_msvcrt)
 
         assert poll(auth_event, received) == "ac"
+
+    def test_windows_a_grave_is_typed_character_not_prefix(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """U+00E0 shares its value with the extended-key prefix and has no scan code."""
+        import threading  # noqa: PLC0415
+
+        poll = self._import_poll()
+        auth_event = threading.Event()
+        fake_msvcrt = _FakeMsvcrt(["\xe0", "b", "\r"])
+        _install_fake_msvcrt(monkeypatch, fake_msvcrt)
+
+        assert poll(auth_event, [None]) == "\xe0b"
 
     def test_windows_ctrl_z_eof_returns_none(self, monkeypatch: pytest.MonkeyPatch):
         import threading  # noqa: PLC0415
@@ -910,8 +942,7 @@ class TestPollForToken:
         poll = self._import_poll()
         auth_event = threading.Event()
         fake_msvcrt = _FakeMsvcrt(["\x1a"])
-        monkeypatch.setattr("tabpfn.browser_auth.sys.platform", "win32")
-        monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+        _install_fake_msvcrt(monkeypatch, fake_msvcrt)
 
         assert poll(auth_event, [None]) is None
 
@@ -923,8 +954,7 @@ class TestPollForToken:
         poll = self._import_poll()
         auth_event = threading.Event()
         fake_msvcrt = _FakeMsvcrt(["\x03"])
-        monkeypatch.setattr("tabpfn.browser_auth.sys.platform", "win32")
-        monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+        _install_fake_msvcrt(monkeypatch, fake_msvcrt)
 
         with pytest.raises(KeyboardInterrupt):
             poll(auth_event, [None])

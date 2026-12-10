@@ -405,6 +405,47 @@ def _consume_windows_char(ch: str, chars: list[str]) -> tuple[bool, str | None]:
     return False, None
 
 
+def _next_key_is_special() -> bool:
+    """Return whether the next console key press is an arrow or function key."""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class _KeyEvent(ctypes.Structure):
+        _fields_ = (
+            ("key_down", wintypes.BOOL),
+            ("repeat", wintypes.WORD),
+            ("virtual_key", wintypes.WORD),
+            ("scan_code", wintypes.WORD),
+            ("char", wintypes.WCHAR),
+            ("control_keys", wintypes.DWORD),
+        )
+
+    class _Event(ctypes.Union):
+        _fields_ = (("key", _KeyEvent), ("pad", ctypes.c_byte * 16))
+
+    class _InputRecord(ctypes.Structure):
+        _fields_ = (("event_type", wintypes.WORD), ("event", _Event))
+
+    # Shift, Ctrl, Alt, Caps Lock, Num Lock, Scroll Lock, Windows keys.
+    modifier_keys = {0x10, 0x11, 0x12, 0x14, 0x90, 0x91, 0x5B, 0x5C}
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+    records = (_InputRecord * 32)()
+    count = wintypes.DWORD()
+    if not kernel32.PeekConsoleInputW(handle, records, 32, ctypes.byref(count)):
+        return False
+    for record in records[: count.value]:
+        key = record.event.key
+        if record.event_type != 1 or not key.key_down:  # KEY_EVENT, key press
+            continue
+        if key.char != "\x00":
+            return False
+        if key.virtual_key not in modifier_keys:
+            return True
+    return False
+
+
 def _poll_for_token_windows(
     auth_event: threading.Event, received_token: list[str | None]
 ) -> str | None:
@@ -420,10 +461,13 @@ def _poll_for_token_windows(
             auth_event.wait(0.05)
             continue
 
+        # The CRT returns a special key as a prefix plus a scan code held in an
+        # internal buffer that kbhit() cannot see. The character "a-grave" also
+        # equals the prefix "\xe0", so classify the key before reading it.
+        special = _next_key_is_special()
         ch = msvcrt.getwch()
-        # Function / arrow key prefix: drain the buffered scan code.
-        if ch in ("\x00", "\xe0"):
-            msvcrt.getwch()
+        if ch == "\x00" or (special and ch == "\xe0"):
+            msvcrt.getwch()  # Discard the scan code.
             continue
 
         done, token = _consume_windows_char(ch, chars)
