@@ -22,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import subprocess
 import sys
@@ -29,6 +30,8 @@ from pathlib import Path
 
 import pytest
 import torch
+
+logger = logging.getLogger(__name__)
 
 FULL_RUN = os.environ.get("EXAMPLE_FULL", "0") == "1"
 EXAMPLE_TIMEOUT_SECONDS = 900 if FULL_RUN else 120
@@ -90,7 +93,10 @@ def test_example(request: pytest.FixtureRequest, example_file: dict) -> None:
         pytest.skip(f"Example {name} requires a CUDA GPU")
 
     required_module = example_file["requires_module"]
-    if required_module is not None and importlib.util.find_spec(required_module) is None:
+    if (
+        required_module is not None
+        and importlib.util.find_spec(required_module) is None
+    ):
         pytest.skip(f"Example {name} requires optional module {required_module!r}")
 
     env = dict(os.environ)
@@ -116,9 +122,10 @@ def test_example(request: pytest.FixtureRequest, example_file: dict) -> None:
                 f"Example {name} did not complete within "
                 f"{EXAMPLE_TIMEOUT_SECONDS}s (full run: a timeout is a failure)",
             )
-        print(
-            f"{name}: ran {EXAMPLE_TIMEOUT_SECONDS}s without error "
-            f"(smoke mode; completion not verified)",
+        logger.info(
+            "%s: ran %ss without error (smoke mode; completion not verified)",
+            name,
+            EXAMPLE_TIMEOUT_SECONDS,
         )
         return
 
