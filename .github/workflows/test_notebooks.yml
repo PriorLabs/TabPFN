@@ -1,7 +1,8 @@
 name: Test Notebooks
 
 # Executes example notebooks in examples/notebooks/ headlessly against the
-# local TabPFN checkout via the shared reusable workflow in PriorLabs/.github.
+# local TabPFN checkout via the shared reusable workflow in
+# PriorLabs/tabpfn-cookbook.
 #
 # Databricks_MLflow.ipynb requires a Databricks/MLflow cluster and is skipped
 # here (its pip dependencies are still checked by nightly-notebook-check.yml).
@@ -26,7 +27,7 @@ permissions:
 
 jobs:
   test-notebooks:
-    uses: PriorLabs/.github/.github/workflows/test-notebooks.yml@main
+    uses: PriorLabs/tabpfn-cookbook/.github/workflows/_reusable-test-notebooks.yml@main
     with:
       notebook_glob: "examples/notebooks/**/*.ipynb"
       notebooks: ${{ inputs.notebooks || '' }}
