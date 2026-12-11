@@ -1,0 +1,30 @@
+name: Example full run (GPU)
+run-name: "Example full run on ${{ github.ref_name }}"
+
+# Runs every example script in examples/ to completion at full size on GPU via
+# the shared reusable workflow in PriorLabs/.github. Complements the per-PR
+# CPU smoke gate in ci.yml.
+
+on:
+  schedule:
+    - cron: "0 3 */2 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  example_full:
+    uses: PriorLabs/.github/.github/workflows/test-examples-full.yml@main
+    with:
+      runner: "ubuntu-22.04-4core-gpu"
+      python_version: "3.12"
+      timeout_minutes: 90
+      uv_sync_args: "--group ci"
+      gpu: true
+      enable_sklearn_cache: true
+      download_models_script: "scripts/download_all_models.py"
+      pytest_args: "tests/test_examples.py --run-examples -v -ra"
+      issue_title: "Scheduled example full run (GPU) failed"
+    secrets: inherit

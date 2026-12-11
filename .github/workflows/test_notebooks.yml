@@ -1,0 +1,43 @@
+name: Test Notebooks
+
+# Executes example notebooks in examples/notebooks/ headlessly against the
+# local TabPFN checkout via the shared reusable workflow in PriorLabs/.github.
+#
+# Databricks_MLflow.ipynb requires a Databricks/MLflow cluster and is skipped
+# here (its pip dependencies are still checked by nightly-notebook-check.yml).
+
+on:
+  pull_request:
+    paths:
+      - "examples/notebooks/**/*.ipynb"
+      - ".github/workflows/test_notebooks.yml"
+  schedule:
+    - cron: "0 5 */2 * *"
+  workflow_dispatch:
+    inputs:
+      notebooks:
+        description: "Optional comma-separated notebook paths to run (empty = all)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  test-notebooks:
+    uses: PriorLabs/.github/.github/workflows/test-notebooks.yml@main
+    with:
+      notebook_glob: "examples/notebooks/**/*.ipynb"
+      notebooks: ${{ inputs.notebooks || '' }}
+      changed_only: ${{ github.event_name == 'pull_request' }}
+      skip: "Databricks_MLflow"
+      install_mode: "override-local"
+      override_package: "tabpfn"
+      runner: "ubuntu-22.04-4core-gpu"
+      timeout_minutes: 60
+      cell_timeout_seconds: 900
+      skip_missing_secrets: true
+      report_failure: ${{ github.event_name != 'pull_request' }}
+      issue_title: "Scheduled notebook test run failed"
+    secrets: inherit

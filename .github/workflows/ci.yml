@@ -276,6 +276,9 @@ jobs:
       - name: Run Tests
         run: uv run --no-sync pytest tests/
 
+      - name: Run Example Smoke Tests
+        run: uv run --no-sync pytest tests/test_examples.py --run-examples -v
+
       - *save-hf-cache
 
   # -------------------------------------------------------------------
