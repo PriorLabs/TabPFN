@@ -9,7 +9,11 @@ from typing_extensions import override
 
 import numpy as np
 from sklearn.preprocessing import QuantileTransformer
+from sklearn.utils import resample
+from sklearn.utils.fixes import parse_version
 from sklearn.utils.validation import _num_samples
+
+from tabpfn.misc._sklearn_compat import sklearn_version
 
 _DEFAULT_SUBSAMPLE = 100_000
 
@@ -152,6 +156,26 @@ class AdaptiveQuantileTransformer(QuantileTransformer):
         finally:
             self.n_quantiles = user_n_quantiles
             self.random_state = user_random_state
+
+    @override
+    def _dense_fit(
+        self,
+        X: np.ndarray,
+        random_state: np.random.RandomState,
+        sample_weight: np.ndarray | None = None,
+    ) -> None:
+        # scikit-learn 1.10 estimates quantiles with the "averaged_inverted_cdf"
+        # method and subsamples with replacement. Keep the linear estimate and
+        # the subsampling without replacement of earlier versions, which the
+        # GPU path (`torch.nanquantile`) reproduces.
+        if sklearn_version < parse_version("1.10"):
+            super()._dense_fit(X, random_state)
+            return
+        if self.subsample is not None and self.subsample < X.shape[0]:
+            X = resample(
+                X, replace=False, n_samples=self.subsample, random_state=random_state
+            )
+        self.quantiles_ = np.nanpercentile(X, self.references_ * 100, axis=0)
 
     @override
     def transform(self, X: np.ndarray) -> np.ndarray:

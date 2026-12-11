@@ -991,12 +991,24 @@ else:
     from sklearn.utils._dataframe import (
         is_df_or_series,  # noqa: F401
         is_pandas_df_or_series,  # noqa: F401
-        is_pandas_df,  # noqa: F401
         is_pyarrow_data,  # noqa: F401
         is_polars_df_or_series,  # noqa: F401
         is_polars_df,  # noqa: F401
     )
     from sklearn.metrics._classification import _check_targets  # noqa: F401
+
+    # scikit-learn 1.10 removed `is_pandas_df` from `sklearn.utils._dataframe`.
+    try:
+        from sklearn.utils._dataframe import is_pandas_df  # noqa: F401
+    except ImportError:
+
+        def is_pandas_df(X):
+            """Return True if the X is a pandas dataframe."""
+            try:
+                pd = sys.modules["pandas"]
+            except KeyError:
+                return False
+            return isinstance(X, pd.DataFrame)
 
 
 ########################################################################################
