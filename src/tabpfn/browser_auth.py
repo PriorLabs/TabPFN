@@ -372,12 +372,138 @@ def _serve_until_event(
             break
 
 
+def _consume_windows_char(ch: str, chars: list[str]) -> tuple[bool, str | None]:
+    """Process one console character; return ``(done, token)``."""
+    if ch == "\x03":  # Ctrl+C
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        raise KeyboardInterrupt
+    if ch in ("\x04", "\x1a") and not chars:  # Ctrl+D / Ctrl+Z EOF
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        return True, None
+    if ch in ("\r", "\n"):
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        token = "".join(chars).strip()
+        chars.clear()
+        if token:
+            return True, token
+        sys.stdout.write("API key (or press Enter to keep waiting): ")
+        sys.stdout.flush()
+        return False, None
+    if ch in ("\x08", "\x7f"):  # Backspace
+        if chars:
+            chars.pop()
+            sys.stdout.write("\b \b")
+            sys.stdout.flush()
+        return False, None
+
+    chars.append(ch)
+    sys.stdout.write(ch)
+    sys.stdout.flush()
+    return False, None
+
+
+def _next_key_is_special() -> bool:
+    """Return whether the next console key press is an arrow or function key."""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class _KeyEvent(ctypes.Structure):
+        _fields_ = (
+            ("key_down", wintypes.BOOL),
+            ("repeat", wintypes.WORD),
+            ("virtual_key", wintypes.WORD),
+            ("scan_code", wintypes.WORD),
+            ("char", wintypes.WCHAR),
+            ("control_keys", wintypes.DWORD),
+        )
+
+    class _Event(ctypes.Union):
+        _fields_ = (("key", _KeyEvent), ("pad", ctypes.c_byte * 16))
+
+    class _InputRecord(ctypes.Structure):
+        _fields_ = (("event_type", wintypes.WORD), ("event", _Event))
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+    records = (_InputRecord * 32)()
+    count = wintypes.DWORD()
+    if not kernel32.PeekConsoleInputW(handle, records, 32, ctypes.byref(count)):
+        return False
+    pressed = [
+        (record.event.key.char, record.event.key.virtual_key)
+        for record in records[: count.value]
+        if record.event_type == 1 and record.event.key.key_down  # KEY_EVENT
+    ]
+    return _first_readable_key_is_extended(pressed)
+
+
+# Virtual-key codes that the CRT maps to a prefix plus scan code: PgUp, PgDn,
+# End, Home, arrows, Insert, Delete and F1-F12.
+_CRT_EXTENDED_VIRTUAL_KEYS = (
+    frozenset(range(0x21, 0x29)) | {0x2D, 0x2E} | set(range(0x70, 0x7C))
+)
+
+
+def _first_readable_key_is_extended(pressed: list[tuple[str, int]]) -> bool:
+    """Return whether ``getwch`` would return an extended-key prefix first.
+
+    *pressed* lists the queued key-down events as ``(char, virtual_key)``.
+    ``getwch`` silently skips null-character keys that have no extended-key
+    mapping (modifiers, media keys), so only the first key it would return
+    counts.
+    """
+    for char, virtual_key in pressed:
+        if char != "\x00":
+            return False
+        if virtual_key in _CRT_EXTENDED_VIRTUAL_KEYS:
+            return True
+    return False
+
+
+def _poll_for_token_windows(
+    auth_event: threading.Event, received_token: list[str | None]
+) -> str | None:
+    """Poll the Windows console for a pasted API key until *auth_event* is set."""
+    if sys.platform != "win32":
+        return None
+
+    import msvcrt  # noqa: PLC0415
+
+    chars: list[str] = []
+    while not auth_event.is_set():
+        if not msvcrt.kbhit():
+            auth_event.wait(0.05)
+            continue
+
+        # The CRT returns a special key as a prefix plus a scan code held in an
+        # internal buffer that kbhit() cannot see. The character "a-grave" also
+        # equals the prefix "\xe0", so classify the key before reading it.
+        special = _next_key_is_special()
+        ch = msvcrt.getwch()
+        if ch == "\x00" or (special and ch == "\xe0"):
+            msvcrt.getwch()  # Discard the scan code.
+            continue
+
+        done, token = _consume_windows_char(ch, chars)
+        if done:
+            return token
+
+    return received_token[0]
+
+
 def _poll_for_token(
     auth_event: threading.Event, received_token: list[str | None]
 ) -> str | None:
     """Read token from stdin or wait for browser callback, whichever comes first."""
     sys.stdout.write("API key (or press Enter to keep waiting): ")
     sys.stdout.flush()
+    if sys.platform == "win32":
+        return _poll_for_token_windows(auth_event, received_token)
+
     while not auth_event.is_set():
         ready, _, _ = select.select([sys.stdin], [], [], 0.5)
         if not ready:
