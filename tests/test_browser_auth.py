@@ -876,6 +876,27 @@ def _install_fake_msvcrt(
     )
 
 
+class TestFirstReadableKeyIsExtended:
+    @pytest.mark.parametrize(
+        ("pressed", "expected"),
+        [
+            ([("\x00", 0x25)], True),  # Left arrow
+            ([("\x00", 0x70)], True),  # F1
+            ([("\x00", 0x10), ("\x00", 0x25)], True),  # skipped Shift, then Left
+            ([("\x00", 0x10), ("\xe0", 0x00)], False),  # skipped key, then a-grave
+            ([("\x00", 0xAD), ("a", 0x41)], False),  # unmapped key, then typed char
+            ([("\xe0", 0x30)], False),  # typed a-grave
+            ([], False),
+        ],
+    )
+    def test_classification(self, pressed, expected):
+        from tabpfn.browser_auth import (  # noqa: PLC0415
+            _first_readable_key_is_extended,
+        )
+
+        assert _first_readable_key_is_extended(pressed) is expected
+
+
 class TestPollForToken:
     def _import_poll(self):  # noqa: ANN202
         from tabpfn.browser_auth import _poll_for_token  # noqa: PLC0415

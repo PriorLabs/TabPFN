@@ -426,8 +426,6 @@ def _next_key_is_special() -> bool:
     class _InputRecord(ctypes.Structure):
         _fields_ = (("event_type", wintypes.WORD), ("event", _Event))
 
-    # Shift, Ctrl, Alt, Caps Lock, Num Lock, Scroll Lock, Windows keys.
-    modifier_keys = {0x10, 0x11, 0x12, 0x14, 0x90, 0x91, 0x5B, 0x5C}
     kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
     kernel32.GetStdHandle.restype = wintypes.HANDLE
     handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
@@ -435,13 +433,33 @@ def _next_key_is_special() -> bool:
     count = wintypes.DWORD()
     if not kernel32.PeekConsoleInputW(handle, records, 32, ctypes.byref(count)):
         return False
-    for record in records[: count.value]:
-        key = record.event.key
-        if record.event_type != 1 or not key.key_down:  # KEY_EVENT, key press
-            continue
-        if key.char != "\x00":
+    pressed = [
+        (record.event.key.char, record.event.key.virtual_key)
+        for record in records[: count.value]
+        if record.event_type == 1 and record.event.key.key_down  # KEY_EVENT
+    ]
+    return _first_readable_key_is_extended(pressed)
+
+
+# Virtual-key codes that the CRT maps to a prefix plus scan code: PgUp, PgDn,
+# End, Home, arrows, Insert, Delete and F1-F12.
+_CRT_EXTENDED_VIRTUAL_KEYS = (
+    frozenset(range(0x21, 0x29)) | {0x2D, 0x2E} | set(range(0x70, 0x7C))
+)
+
+
+def _first_readable_key_is_extended(pressed: list[tuple[str, int]]) -> bool:
+    """Return whether ``getwch`` would return an extended-key prefix first.
+
+    *pressed* lists the queued key-down events as ``(char, virtual_key)``.
+    ``getwch`` silently skips null-character keys that have no extended-key
+    mapping (modifiers, media keys), so only the first key it would return
+    counts.
+    """
+    for char, virtual_key in pressed:
+        if char != "\x00":
             return False
-        if key.virtual_key not in modifier_keys:
+        if virtual_key in _CRT_EXTENDED_VIRTUAL_KEYS:
             return True
     return False
 
