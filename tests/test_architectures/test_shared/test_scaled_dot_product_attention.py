@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import os
+from collections.abc import Callable, Iterator
 from typing import Any, TypedDict
 
 import pytest
@@ -18,6 +19,7 @@ from tabpfn.architectures.shared.scaled_dot_product_attention import (
     _FLASH_BACKWARD_MAX_ELEMENTS,
     _FLASH_MIN_HEAD_DIM,
     _FLASH_QUERY_BLOCK,
+    _packed_query_selects_cudnn,
     _torch_sdpa,
 )
 
@@ -397,11 +399,28 @@ _NVIDIA_CUDA_ONLY = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def stub_sdp_choice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[[SDPBackend], None]]:
+    """Let SDPA report a fixed backend, with a fresh cuDNN check cache."""
+
+    def stub(backend: SDPBackend) -> None:
+        monkeypatch.setattr(
+            torch, "_fused_sdp_choice", lambda *_args, **_kwargs: backend.value
+        )
+
+    _packed_query_selects_cudnn.cache_clear()
+    yield stub
+    _packed_query_selects_cudnn.cache_clear()
+
+
 @_NVIDIA_CUDA_ONLY
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(("head_dim", "value_dim"), [(64, 64), (16, 32)])
 def test__torch_sdpa__mqa__packs_heads_into_query_rows(
     monkeypatch: pytest.MonkeyPatch,
+    stub_sdp_choice: Callable[[SDPBackend], None],
     dtype: torch.dtype,
     head_dim: int,
     value_dim: int,
@@ -409,11 +428,7 @@ def test__torch_sdpa__mqa__packs_heads_into_query_rows(
     """With one shared K/V head, SDPA gets a single query head with all rows."""
     seq_q = 10
     shapes = _record_sdpa_calls(monkeypatch)
-    monkeypatch.setattr(
-        torch,
-        "_fused_sdp_choice",
-        lambda *_args, **_kwargs: SDPBackend.FLASH_ATTENTION.value,
-    )
+    stub_sdp_choice(SDPBackend.FLASH_ATTENTION)
     q = torch.empty(2, seq_q, 16, head_dim, device="cuda", dtype=dtype)
     k = torch.empty(2, 1_024, 1, head_dim, device="cuda", dtype=dtype)
     v = torch.empty(2, 1_024, 1, value_dim, device="cuda", dtype=dtype)
@@ -455,7 +470,9 @@ def test__torch_sdpa__packed_mqa__empty_query_preserves_value_width() -> None:
     ],
 )
 def test__torch_sdpa__packing_not_applicable__keeps_query_heads(
-    monkeypatch: pytest.MonkeyPatch, case: str
+    monkeypatch: pytest.MonkeyPatch,
+    stub_sdp_choice: Callable[[SDPBackend], None],
+    case: str,
 ) -> None:
     """Keep the query heads when packing is disabled."""
     device = "cpu" if case == "cpu" else "cuda"
@@ -477,11 +494,7 @@ def test__torch_sdpa__packing_not_applicable__keeps_query_heads(
             raising=False,
         )
     if case == "cudnn":
-        monkeypatch.setattr(
-            torch,
-            "_fused_sdp_choice",
-            lambda *_args, **_kwargs: SDPBackend.CUDNN_ATTENTION.value,
-        )
+        stub_sdp_choice(SDPBackend.CUDNN_ATTENTION)
 
     with torch.set_grad_enabled(case == "grad"):
         out = _torch_sdpa(q, k, v)
