@@ -165,8 +165,12 @@ def _packed_query_selects_cudnn(
     head_dim: int,
     value_dim: int,
     backends: tuple[SDPBackend, ...],
+    deterministic_mode: tuple[bool, bool],  # noqa: ARG001  (cache key only)
 ) -> bool:
-    """Check whether SDPA would run cuDNN attention for a packed MQA query."""
+    """Check whether SDPA would run cuDNN attention for a packed MQA query.
+
+    ``deterministic_mode`` only keys the cache, since it changes the SDPA choice.
+    """
     q = torch.empty(1, 1, 16, head_dim, device=device, dtype=dtype)  # packed query
     k = torch.empty(1, 1, 128, head_dim, device=device, dtype=dtype)  # one K/V head
     v = torch.empty(1, 1, 128, value_dim, device=device, dtype=dtype)
@@ -214,6 +218,10 @@ def _torch_sdpa(
             q_BSHD.shape[-1],
             v_BSJD.shape[-1],
             tuple(backends),
+            (
+                torch.are_deterministic_algorithms_enabled(),
+                torch.is_deterministic_algorithms_warn_only_enabled(),
+            ),
         )
     )
     if pack_query_heads:
