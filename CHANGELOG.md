@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.4.0] - 2026-12-14
+
+### Added
+
+- Add a FlashAttention-4 attention backend for Hopper and Blackwell GPUs, installed with `pip install "tabpfn[fa4]"` (or `[fa4-cu13]` on CUDA 13) and used automatically for fp16 attention. bf16 stays on SDPA on Blackwell, with a one-time warning. The FA3 backend is unchanged and, when installed, still takes the Hopper calls it took before; FA4 serves the rest. ([#1291](https://github.com/PriorLabs/TabPFN/pull/1291))
+- Add multi-target regression to `TabPFNRegressor`: `fit` accepts `y` of shape `(n_samples, n_targets)`, and `predict` returns one column per target. With an integer `random_state`, each target is predicted exactly as a separate single-target fit would predict it, and all targets share one copy of the model weights. The per-target regressors are available as `target_estimators_`. ([#1449](https://github.com/PriorLabs/TabPFN/pull/1449))
+- Add multi-target finetuning to `FinetunedTabPFNRegressor`: `fit` accepts `y` of shape `(n_samples, n_targets)` and finetunes one shared model on all targets, and `predict` returns one column per target. Validation weighs every target equally, whatever its scale. ([#1450](https://github.com/PriorLabs/TabPFN/pull/1450))
+- Add an experimental `additional_model_input` argument to `fit`. It is passed unchanged to the model, for architectures that support it. ([#1472](https://github.com/PriorLabs/TabPFN/pull/1472))
+
+### Changed
+
+- A `kv_cache_precision` that the model does not support now raises a `ValueError`, instead of warning and keeping the cache unquantized. `"adaptive"` on such a model uses the model's default. ([#1469](https://github.com/PriorLabs/TabPFN/pull/1469))
+
+
 ## [10.3.0] - 2026-11-26
 
 ### Added
