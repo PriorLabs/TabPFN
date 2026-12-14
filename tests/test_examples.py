@@ -34,7 +34,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 FULL_RUN = os.environ.get("EXAMPLE_FULL", "0") == "1"
-EXAMPLE_TIMEOUT_SECONDS = 900 if FULL_RUN else 120
+EXAMPLE_TIMEOUT_SECONDS = 900 if FULL_RUN else 60
 
 # Examples that cannot run in CI (e.g. require external cloud endpoints).
 SKIP_EXAMPLES: dict[str, str] = {

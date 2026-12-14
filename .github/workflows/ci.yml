@@ -276,8 +276,42 @@ jobs:
       - name: Run Tests
         run: uv run --no-sync pytest tests/
 
+      - *save-hf-cache
+
+  # -------------------------------------------------------------------
+  # Example Smoke Tests (runs in parallel so it never delays GPU tests)
+  # -------------------------------------------------------------------
+  test_examples_smoke:
+    name: Test Examples (Smoke)
+    needs: check_python_linting
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      TABPFN_TOKEN: ${{ secrets.TABPFN_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.3.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@eac588ad8def6316056a12d4907a9d4d84ff7a3b # v7.3.0
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --group ci --resolution highest
+
+      - *restore-hf-cache
+      - *restore-model-cache
+      - *download-models
+
       - name: Run Example Smoke Tests
-        run: uv run --no-sync pytest tests/test_examples.py --run-examples -v
+        run: uv run --no-sync pytest tests/test_examples.py --run-examples -v -ra
 
       - *save-hf-cache
 

@@ -7,9 +7,22 @@ run-name: "Example full run on ${{ github.ref_name }}"
 # each example starts and runs without crashing.
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "examples/**"
+      - "pyproject.toml"
+      - "tests/test_examples.py"
+      - ".github/workflows/test_examples_full.yml"
   schedule:
-    - cron: "0 3 */2 * *"
+    # Biweekly fallback (1st & 15th of each month) to catch upstream dep / weight drift.
+    - cron: "0 3 1,15 * *"
   workflow_dispatch:
+
+concurrency:
+  group: example-full-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

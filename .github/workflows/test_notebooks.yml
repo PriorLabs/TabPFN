@@ -12,14 +12,26 @@ on:
     paths:
       - "examples/notebooks/**/*.ipynb"
       - ".github/workflows/test_notebooks.yml"
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "examples/notebooks/**"
+      - "pyproject.toml"
+      - ".github/workflows/test_notebooks.yml"
   schedule:
-    - cron: "0 5 */2 * *"
+    # Biweekly fallback (1st & 15th of each month) to catch upstream dep / weight drift.
+    - cron: "0 5 1,15 * *"
   workflow_dispatch:
     inputs:
       notebooks:
         description: "Optional comma-separated notebook paths to run (empty = all)."
         type: string
         default: ""
+
+concurrency:
+  group: test-notebooks-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
