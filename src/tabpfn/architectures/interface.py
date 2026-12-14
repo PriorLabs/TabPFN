@@ -15,7 +15,14 @@ from pydantic.dataclasses import dataclass
 from torch import Tensor, nn
 
 AttentionReadout = Literal["decoder", "last_icl"]
-"""An attention layer whose weights over the training rows can be read out."""
+"""An attention layer whose weights over the training rows can be read out.
+
+- `"decoder"`: the classification decoder, whose weights are the class vote.
+- `"last_icl"`: the last in-context-learning attention layer, for both tasks.
+"""
+
+RegressorAttentionReadout = Literal["last_icl"]
+"""The attention readouts of a regressor: it has no attention decoder."""
 
 
 @dataclass
@@ -206,19 +213,15 @@ class Architecture(nn.Module, ABC):
     """
 
     supported_attention_readouts: frozenset[AttentionReadout] = frozenset()
-    """The attention readouts this architecture can return, see `attention_readout`.
-    """
+    """The attention readouts `forward` can return, see its `attention_readout`.
 
-    attention_readout: AttentionReadout | None = None
-    """Which attention weights `forward` adds to its dict output, if any.
-
-    When set, and `forward` is called with `only_return_standard_out=False`, the
-    output gains an `"attention_readout"` entry of shape
-    `(test rows, batch size, train rows)`: the attention each test row pays to the
-    training rows, averaged over heads, summing to 1 over the training rows.
-    - `"decoder"`: the classification decoder, whose weights are the class vote.
-    - `"last_icl"`: the last in-context-learning attention layer.
-    The estimators' `get_attention_readout` set this for the duration of a call.
+    An architecture that lists any here takes an `attention_readout` keyword
+    argument in `forward`. When it is given, `forward` must also get
+    `only_return_standard_out=False`, and its output gains an
+    `"attention_readout"` entry of shape `(test rows, batch size, train rows)`:
+    the attention each test row pays to the training rows, averaged over heads,
+    summing to 1 over the training rows. The readout is an argument of the call,
+    not state of the model, so concurrent calls on one model do not interfere.
     """
 
     @overload
@@ -295,6 +298,9 @@ class Architecture(nn.Module, ABC):
         An architecture may also take an `additional_input` keyword argument: the
         `additional_model_input` given to `fit`, passed unchanged. It is passed
         only when given.
+        An architecture that supports attention readouts also takes an
+        `attention_readout` keyword argument, see `supported_attention_readouts`.
+        It is passed only when a readout is asked for.
 
         Returns:
             If `only_return_standard_out`, then a Tensor of shape

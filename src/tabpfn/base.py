@@ -1629,12 +1629,12 @@ def get_embeddings(
     return np.array(embeddings)
 
 
-def _attention_readout_architectures(
+def _check_attention_readout_supported(
     model: TabPFNClassifier | TabPFNRegressor,
     layer: AttentionReadout,
     is_regressor: bool,  # noqa: FBT001
-) -> list[Architecture]:
-    """Every model copy the readout runs on, after checking each supports `layer`."""
+) -> None:
+    """Raise unless the fitted model's engine and every model support `layer`."""
     if layer == "decoder" and is_regressor:
         raise TabPFNValidationError(
             "The regressor has no attention decoder; its output head is a linear "
@@ -1658,15 +1658,14 @@ def _attention_readout_architectures(
             "get_attention_readout needs a model fitted with `fit`; models fitted "
             "with `fit_from_preprocessed` are not supported."
         )
-    architectures = [m for cache in executor.model_caches for m in cache.models()]
-    for architecture in architectures:
+    for cache in executor.model_caches:
+        architecture = cache.get_any()
         if layer not in architecture.supported_attention_readouts:
             raise TabPFNValidationError(
                 f"The {type(architecture).__name__} architecture does not support "
                 f"the {layer!r} attention readout. It is available for TabPFN v3 "
                 "and v3.5 checkpoints."
             )
-    return architectures
 
 
 def get_attention_readout(
@@ -1725,7 +1724,7 @@ def get_attention_readout(
             "get_attention_readout is not available for a regressor fitted on a "
             "constant target: the model is not run, it predicts the constant."
         )
-    architectures = _attention_readout_architectures(model, layer, is_regressor)
+    _check_attention_readout_supported(model, layer, is_regressor)
     executor = model.executor_
 
     check_input_shape_matches(X, estimator=model)
@@ -1735,39 +1734,34 @@ def get_attention_readout(
     n_train = model.n_train_samples_
     member_rows = model.ensemble_preprocessor_.subsample_row_indices
     weights: list[np.ndarray] = []
-    try:
-        for architecture in architectures:
-            architecture.attention_readout = layer
-        for member, (output, _) in enumerate(
-            executor.iter_outputs(
-                X,
-                autocast=model.use_autocast_,
-                task_type="regression" if is_regressor else "multiclass",
-                only_return_standard_out=False,
+    # The readout is an argument of this call's forward passes, not a flag on the
+    # shared model, so concurrent calls on the same estimator do not interfere.
+    for member, (output, _) in enumerate(
+        executor.iter_outputs(
+            X,
+            autocast=model.use_autocast_,
+            task_type="regression" if is_regressor else "multiclass",
+            only_return_standard_out=False,
+            attention_readout=layer,
+        )
+    ):
+        output_dict = typing.cast("dict[str, torch.Tensor]", output)
+        member_weights = (
+            output_dict["attention_readout"].squeeze(1).float().cpu().numpy()
+        )
+        rows = None if member_rows is None else member_rows[member]
+        n_member_rows = n_train if rows is None else len(rows)
+        if member_weights.shape[1] != n_member_rows:
+            raise RuntimeError(
+                f"Ensemble member {member} attended to "
+                f"{member_weights.shape[1]} training rows, expected "
+                f"{n_member_rows}; cannot map its weights to the training rows."
             )
-        ):
-            output_dict = typing.cast("dict[str, torch.Tensor]", output)
-            member_weights = (
-                output_dict["attention_readout"].squeeze(1).float().cpu().numpy()
-            )
-            rows = None if member_rows is None else member_rows[member]
-            n_member_rows = n_train if rows is None else len(rows)
-            if member_weights.shape[1] != n_member_rows:
-                raise RuntimeError(
-                    f"Ensemble member {member} attended to "
-                    f"{member_weights.shape[1]} training rows, expected "
-                    f"{n_member_rows}; cannot map its weights to the training rows."
-                )
-            if rows is not None:
-                full = np.zeros((member_weights.shape[0], n_train), np.float32)
-                np.add.at(full, (slice(None), rows), member_weights)
-                member_weights = full
-            weights.append(member_weights)
-    finally:
-        # Read the copies again: the engine may have made new ones, copying the flag.
-        for cache in executor.model_caches:
-            for architecture in cache.models():
-                architecture.attention_readout = None
+        if rows is not None:
+            full = np.zeros((member_weights.shape[0], n_train), np.float32)
+            np.add.at(full, (slice(None), rows), member_weights)
+            member_weights = full
+        weights.append(member_weights)
 
     stacked = np.stack(weights)
     return stacked.mean(axis=0) if average_over_estimators else stacked

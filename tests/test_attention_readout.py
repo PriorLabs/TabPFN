@@ -219,8 +219,6 @@ def test__get_attention_readout__shape_and_normalisation(
     assert (per_member >= 0).all()
     np.testing.assert_allclose(per_member.sum(-1), 1.0, atol=1e-5)
     np.testing.assert_allclose(weights, per_member.mean(0), atol=1e-6)
-    # The flag is only set for the duration of the call.
-    assert all(m.attention_readout is None for m in est.models_)
 
 
 def test__get_attention_readout__defaults() -> None:
@@ -356,3 +354,53 @@ def test__get_attention_readout__constant_target_refit_does_not_reuse_old_fit() 
     reg.fit(X_train + 20, np.ones_like(y_train))
     with pytest.raises(TabPFNValidationError, match="constant target"):
         reg.get_attention_readout(X_test)
+
+
+def test__get_attention_readout__concurrent_calls_do_not_interfere() -> None:
+    """The readout is a forward argument, not state on the shared model.
+
+    A second readout call on the same fitted estimator, here nested in the first
+    call's forward as a stand-in for another thread, neither breaks the first call
+    nor changes which layer it returns.
+    """
+    X_train, y_train, X_test = _data("classifier")
+    clf = _estimator("v3.5", "classifier").fit(X_train, y_train)
+    decoder_alone = clf.get_attention_readout(X_test, layer="decoder")
+    last_icl_alone = clf.get_attention_readout(X_test, layer="last_icl")
+
+    nested: list[np.ndarray] = []
+    started: list[bool] = []
+
+    def other_caller(*_: object, **__: object) -> None:
+        # The nested call's own forward fires this hook too: run it only once.
+        if not started:
+            started.append(True)
+            nested.append(clf.get_attention_readout(X_test, layer="last_icl"))
+
+    architecture = clf.executor_.model_caches[0].get_any()
+    handle = architecture.register_forward_pre_hook(other_caller, with_kwargs=True)
+    try:
+        decoder = clf.get_attention_readout(X_test, layer="decoder")
+    finally:
+        handle.remove()
+
+    np.testing.assert_array_equal(decoder, decoder_alone)
+    np.testing.assert_array_equal(nested[0], last_icl_alone)
+
+
+def test__get_attention_readout__several_targets() -> None:
+    """A fit on several targets returns one readout per target, as fitted alone."""
+    X_train, y_train, X_test = _data("regressor")
+    Y = np.stack([y_train, -2.0 * y_train + X_train[:, 1]], axis=1)
+    reg = _estimator("v3.5", "regressor").fit(X_train, Y)
+
+    weights = reg.get_attention_readout(X_test)
+    per_member = reg.get_attention_readout(X_test, average_over_estimators=False)
+
+    assert weights.shape == (2, N_TEST, N_TRAIN)
+    assert per_member.shape == (2, 2, N_TEST, N_TRAIN)
+    for k in range(2):
+        alone = _estimator("v3.5", "regressor").fit(X_train, Y[:, k])
+        np.testing.assert_allclose(
+            weights[k], alone.get_attention_readout(X_test), atol=1e-6
+        )

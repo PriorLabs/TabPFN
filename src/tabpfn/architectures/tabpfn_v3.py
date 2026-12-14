@@ -1884,6 +1884,7 @@ class TabPFNV3(Architecture):
         kv_cache: TabPFNV3Cache | None = None,
         return_kv_cache: bool = False,
         x_is_test_only: bool = False,
+        attention_readout: AttentionReadout | None = None,
     ) -> (
         torch.Tensor
         | dict[str, torch.Tensor]
@@ -1897,6 +1898,10 @@ class TabPFNV3(Architecture):
         train labels — the decoder reads ``y[:num_train]`` for the
         many-class head. Outside the cache path, ``x`` is always the full
         dataset and this flag is ignored.
+
+        ``attention_readout`` adds the attention weights of that layer over the
+        training rows to the output dict, see
+        ``Architecture.supported_attention_readouts``.
         """
         del task_type
         del categorical_inds
@@ -1954,7 +1959,12 @@ class TabPFNV3(Architecture):
         )
 
         # ---- Stage 3: ICL ----
-        readout = None if only_return_standard_out else self.attention_readout
+        readout = attention_readout
+        if readout is not None and only_return_standard_out:
+            raise ValueError(
+                "attention_readout needs only_return_standard_out=False: the "
+                "readout is returned in the output dict."
+            )
         if readout == "decoder" and self.task_type != "multiclass":
             raise ValueError(
                 "The decoder attention readout exists only for classification; "

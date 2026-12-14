@@ -39,7 +39,11 @@ from tabpfn.settings import settings
 from tabpfn.utils import as_tensor_to_read, get_autocast_context
 
 if TYPE_CHECKING:
-    from tabpfn.architectures.interface import Architecture, PerformanceOptions
+    from tabpfn.architectures.interface import (
+        Architecture,
+        AttentionReadout,
+        PerformanceOptions,
+    )
     from tabpfn.architectures.kv_cache import KVCache
     from tabpfn.preprocessing import EnsembleConfig
     from tabpfn.preprocessing.ensemble import (
@@ -98,8 +102,13 @@ def _model_forward_kwargs(
     task_type: str,
     estimator_ids: list[int],
     additional_model_input: Any,
+    attention_readout: AttentionReadout | None = None,
 ) -> dict[str, Any]:
-    """Return the metadata arguments accepted by the architecture."""
+    """Return the metadata arguments accepted by the architecture.
+
+    ``attention_readout`` is passed as a forward argument, never set on the shared
+    model, so concurrent calls on one fitted estimator do not see each other's.
+    """
     parameters = _forward_parameters(model)
     kwargs: dict[str, Any] = {}
     if "task_type" in parameters:
@@ -108,6 +117,8 @@ def _model_forward_kwargs(
         kwargs["estimator_ids"] = estimator_ids
     if additional_model_input is not None:
         kwargs["additional_input"] = additional_model_input
+    if attention_readout is not None:
+        kwargs["attention_readout"] = attention_readout
     return kwargs
 
 
@@ -708,6 +719,7 @@ class InferenceEngineOnDemand(MultiDeviceInferenceEngine):
         autocast: bool,
         task_type: str,
         only_return_standard_out: bool = True,
+        attention_readout: AttentionReadout | None = None,
     ) -> Iterator[tuple[torch.Tensor | dict, EnsembleConfig]]:
         devices = self.get_devices()
         save_peak_mem = should_save_peak_mem(
@@ -765,6 +777,7 @@ class InferenceEngineOnDemand(MultiDeviceInferenceEngine):
                         X_tests=[em.transform_X_test(X) for em in members],
                         autocast=autocast,
                         only_return_standard_out=only_return_standard_out,
+                        attention_readout=attention_readout,
                         save_peak_mem=save_peak_mem,
                         task_type=task_type,
                     )
@@ -799,6 +812,7 @@ class InferenceEngineOnDemand(MultiDeviceInferenceEngine):
         only_return_standard_out: bool,
         save_peak_mem: bool,
         task_type: str,
+        attention_readout: AttentionReadout | None = None,
     ) -> _MemberOutputs:
         """Run the members' forward passes on the given device, batched when possible.
 
@@ -819,6 +833,7 @@ class InferenceEngineOnDemand(MultiDeviceInferenceEngine):
             task_type=task_type,
             sample_weight_mode=self.ensemble_preprocessor.sample_weight_mode,
             additional_model_input=self.ensemble_preprocessor.additional_model_input,
+            attention_readout=attention_readout,
         )
 
 
@@ -1043,6 +1058,7 @@ class InferenceEngineCachePreprocessing(MultiDeviceInferenceEngine):
         autocast: bool,
         task_type: str,
         only_return_standard_out: bool = True,
+        attention_readout: AttentionReadout | None = None,
     ) -> Iterator[tuple[torch.Tensor | dict, EnsembleConfig]]:
         devices = self.get_devices()
 
@@ -1086,6 +1102,7 @@ class InferenceEngineCachePreprocessing(MultiDeviceInferenceEngine):
                 X_tests=[_transform_X_test(members[i]) for i in group],
                 autocast=autocast,
                 only_return_standard_out=only_return_standard_out,
+                attention_readout=attention_readout,
                 save_peak_mem=save_peak_mem,
                 task_type=task_type,
             )
@@ -1122,6 +1139,7 @@ class InferenceEngineCachePreprocessing(MultiDeviceInferenceEngine):
         only_return_standard_out: bool,
         save_peak_mem: bool,
         task_type: str,
+        attention_readout: AttentionReadout | None = None,
     ) -> _MemberOutputs:
         """Run the members' forward passes on the given device, batched when possible.
 
@@ -1142,6 +1160,7 @@ class InferenceEngineCachePreprocessing(MultiDeviceInferenceEngine):
             task_type=task_type,
             sample_weight_mode=self.ensemble_preprocessor.sample_weight_mode,
             additional_model_input=self.ensemble_preprocessor.additional_model_input,
+            attention_readout=attention_readout,
         )
 
     @override
@@ -1632,6 +1651,7 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
         autocast: bool,
         task_type: str,
         only_return_standard_out: bool = True,
+        attention_readout: AttentionReadout | None = None,
     ) -> Iterator[tuple[torch.Tensor | dict, EnsembleConfig]]:
         devices = self.get_devices()
 
@@ -1657,6 +1677,7 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
                 X_tests=[members[i].transform_X_test(X) for i in group],
                 autocast=autocast,
                 only_return_standard_out=only_return_standard_out,
+                attention_readout=attention_readout,
                 save_peak_mem=save_peak_mem,
                 task_type=task_type,
             )
@@ -1692,6 +1713,7 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
         only_return_standard_out: bool,
         save_peak_mem: bool,
         task_type: str,
+        attention_readout: AttentionReadout | None = None,
     ) -> _MemberOutputs:
         """Predict the test rows of the members sharing ``kv_caches[cache_index]``.
 
@@ -1756,6 +1778,7 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
             task_type,
             [member.config.estimator_id for member in members],
             self.ensemble_preprocessor.additional_model_input,
+            attention_readout,
         )
         row_weight_kwargs = _row_weight_kwargs(
             members, self.ensemble_preprocessor.sample_weight_mode, X.device, X.dtype
@@ -1879,6 +1902,7 @@ def _call_model_on_members(  # noqa: PLR0913
     task_type: str,
     sample_weight_mode: str | None,
     additional_model_input: Any,
+    attention_readout: AttentionReadout | None = None,
 ) -> _MemberOutputs:
     """Forward the members, which share a model, from their train and test rows.
 
@@ -1927,6 +1951,7 @@ def _call_model_on_members(  # noqa: PLR0913
             task_type,
             [members[i].config.estimator_id for i in positions],
             additional_model_input,
+            attention_readout,
         )
         with (
             get_autocast_context(device, enabled=autocast),
@@ -2136,10 +2161,6 @@ class _PerDeviceModelCache:
             return deepcopy(existing_model).to(device)
 
         self._models = {device: get_on_device(device) for device in devices}
-
-    def models(self) -> list[Architecture]:
-        """Return the copies of the model, one per device."""
-        return list(self._models.values())
 
     def get_any(self) -> Architecture:
         """Return the model on any of its devices, for reading its attributes."""

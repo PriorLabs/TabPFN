@@ -157,8 +157,8 @@ if TYPE_CHECKING:
     from tabpfn.architectures.interface import (
         Architecture,
         ArchitectureConfig,
-        AttentionReadout,
         PerformanceOptions,
+        RegressorAttentionReadout,
     )
     from tabpfn.architectures.kv_cache import KVCachePrecision
     from tabpfn.constants import MemorySavingMode, XType, YType
@@ -3079,7 +3079,7 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
     def get_attention_readout(
         self,
         X: XType,
-        layer: AttentionReadout = "last_icl",
+        layer: RegressorAttentionReadout = "last_icl",
         *,
         average_over_estimators: bool = True,
     ) -> np.ndarray:
@@ -3096,7 +3096,9 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 so the readout comes from the last in-context-learning attention
                 layer. Its output still passes through an MLP and the output head:
                 the weights show which training rows a test row attended to, not
-                how much each one moves the prediction.
+                how much each one moves the prediction. The type only admits
+                ``"last_icl"``, so a type checker rejects ``"decoder"``, which is
+                for the classifier only.
             average_over_estimators : bool, default=True
                 Average over the ensemble members, or keep one matrix per member.
 
@@ -3105,7 +3107,21 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
                 Shape ``(n_test, n_train)``, or ``(n_estimators, n_test, n_train)``
                 when ``average_over_estimators`` is False. Columns follow the rows
                 passed to ``fit``; each member's weights sum to 1 per test row.
+                After a fit on several targets, one readout per target, stacked on
+                a leading axis: ``(n_targets, n_test, n_train)``, or
+                ``(n_targets, n_estimators, n_test, n_train)``. The targets differ
+                because the training labels are part of the attention's input.
         """
+        check_is_fitted(self)
+        if self.target_estimators_ is not None:
+            return np.stack(
+                [
+                    est.get_attention_readout(
+                        X, layer, average_over_estimators=average_over_estimators
+                    )
+                    for est in self.target_estimators_
+                ]
+            )
         return get_attention_readout(
             self, X, layer, average_over_estimators=average_over_estimators
         )
