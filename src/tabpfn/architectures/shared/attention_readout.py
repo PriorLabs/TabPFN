@@ -60,16 +60,19 @@ def head_averaged_attention_weights(
     if softmax_scaling_layer is not None:
         q_BMHD = softmax_scaling_layer(q_BMHD, N)
     # Scaled queries can exceed the fp16 range in the scores, so compute in fp32.
-    q_BMHD = q_BMHD.float()
-    k_BNJD = k_BNJD.float()
-    heads_per_key = H // J
-    weights_BMN = q_BMHD.new_zeros((B, M, N))
-    # One head at a time keeps the peak memory at a few `(B, M, N)` tensors.
-    for h in range(H):
-        scores_BMN = torch.einsum(
-            "bmd,bnd->bmn", q_BMHD[:, :, h], k_BNJD[:, :, h // heads_per_key]
-        )
-        weights_BMN += torch.softmax(scores_BMN / math.sqrt(D), dim=-1)
+    # Casting the inputs is not enough: under an active autocast, einsum would
+    # still run in fp16 and the scores could overflow to inf before the softmax.
+    with torch.autocast(device_type=q_BMHD.device.type, enabled=False):
+        q_BMHD = q_BMHD.float()
+        k_BNJD = k_BNJD.float()
+        heads_per_key = H // J
+        weights_BMN = q_BMHD.new_zeros((B, M, N))
+        # One head at a time keeps the peak memory at a few `(B, M, N)` tensors.
+        for h in range(H):
+            scores_BMN = torch.einsum(
+                "bmd,bnd->bmn", q_BMHD[:, :, h], k_BNJD[:, :, h // heads_per_key]
+            )
+            weights_BMN += torch.softmax(scores_BMN / math.sqrt(D), dim=-1)
     return weights_BMN / H
 
 

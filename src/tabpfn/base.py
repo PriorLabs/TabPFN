@@ -1710,13 +1710,21 @@ def get_attention_readout(
 
     Raises:
         TabPFNValidationError: If the model or ``layer`` does not support the
-            readout, or the model was fitted with ``fit_from_preprocessed``.
+            readout, the model was fitted with ``fit_from_preprocessed``, or a
+            regressor was fitted on a constant target.
     """
     check_is_fitted(model)
     # Avoid circular imports
     from tabpfn.regressor import TabPFNRegressor  # noqa: PLC0415
 
     is_regressor = isinstance(model, TabPFNRegressor)
+    if is_regressor and getattr(model, "is_constant_target_", False):
+        # A constant-target fit skips the model, so there is no attention to read.
+        # Any executor left from an earlier fit belongs to other training data.
+        raise TabPFNValidationError(
+            "get_attention_readout is not available for a regressor fitted on a "
+            "constant target: the model is not run, it predicts the constant."
+        )
     architectures = _attention_readout_architectures(model, layer, is_regressor)
     executor = model.executor_
 

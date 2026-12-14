@@ -132,6 +132,21 @@ def test__head_averaged_attention_weights__matches_attention_kernel() -> None:
     torch.testing.assert_close(weights.sum(-1), torch.ones(B, M))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA autocast")
+def test__head_averaged_attention_weights__fp32_under_cuda_autocast() -> None:
+    """Large scores stay finite under autocast, which would compute them in fp16.
+
+    q . k = 8 * 100 * 100 = 80000 overflows fp16 (max 65504), so fp16 scores give
+    `inf - inf = NaN` in the softmax. The attention kernel itself stays finite.
+    """
+    q = torch.full((1, 1, 1, 8), 100.0, device="cuda")
+    k = torch.cat([q, -q], dim=1)
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        weights = head_averaged_attention_weights(q, k)
+    assert weights.dtype == torch.float32
+    torch.testing.assert_close(weights.cpu(), torch.tensor([[[1.0, 0.0]]]))
+
+
 @pytest.mark.parametrize("version", ["v3", "v3.5"])
 def test__icl_attention_weights__reproduce_test_row_output(version: Version) -> None:
     """With one head, the test rows' attention output is weights @ values."""
@@ -324,3 +339,20 @@ def test__get_attention_readout__unsupported_architecture() -> None:
     )
     with pytest.raises(TabPFNValidationError, match=r"v3 and v3\.5"):
         clf.get_attention_readout(X_test)
+
+
+def test__get_attention_readout__constant_target_regressor() -> None:
+    X_train, y_train, X_test = _data("regressor")
+    reg = _estimator("v3.5", "regressor").fit(X_train, np.ones_like(y_train))
+    with pytest.raises(TabPFNValidationError, match="constant target"):
+        reg.get_attention_readout(X_test)
+
+
+def test__get_attention_readout__constant_target_refit_does_not_reuse_old_fit() -> None:
+    """A constant-target refit keeps no model, so an older executor must not leak."""
+    X_train, y_train, X_test = _data("regressor")
+    reg = _estimator("v3.5", "regressor").fit(X_train, y_train)
+    reg.get_attention_readout(X_test)
+    reg.fit(X_train + 20, np.ones_like(y_train))
+    with pytest.raises(TabPFNValidationError, match="constant target"):
+        reg.get_attention_readout(X_test)
