@@ -22,7 +22,9 @@ from sklearn.model_selection import train_test_split
 from tabpfn import TabPFNClassifier
 
 # 1. Data — German-Credit-Data-Creditability (OpenML did=46562, 1000 samples, binary classification)
-X, y = fetch_openml(data_id=46562, as_frame=True, return_X_y=True)
+# The pandas ARFF parser of scikit-learn 1.9 fails on this dataset under pandas 3.
+X, y = fetch_openml(data_id=46562, as_frame=True, return_X_y=True, parser="liac-arff")
+y = y.astype(int)  # liac-arff reads the class labels as the strings "0" and "1"
 
 # 2. Split
 X_train, X_test, y_train, y_test = train_test_split(

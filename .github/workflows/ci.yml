@@ -279,10 +279,10 @@ jobs:
       - *save-hf-cache
 
   # -------------------------------------------------------------------
-  # Example Smoke Tests (runs in parallel so it never delays GPU tests)
+  # Examples (every script in examples/, in fast mode)
   # -------------------------------------------------------------------
-  test_examples_smoke:
-    name: Test Examples (Smoke)
+  test_examples:
+    name: Test Examples
     needs: check_python_linting
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -304,14 +304,17 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --group ci --resolution highest
+        # benchmarking_tabpfn.py compares against XGBoost.
+        run: |
+          uv sync --group ci --resolution highest
+          uv pip install xgboost
 
       - *restore-hf-cache
       - *restore-model-cache
       - *download-models
 
-      - name: Run Example Smoke Tests
-        run: uv run --no-sync pytest tests/test_examples.py --run-examples -v -ra
+      - name: Run examples
+        run: uv run --no-sync pytest tests/test_examples.py --run-examples -v -ra --durations=0
 
       - *save-hf-cache
 

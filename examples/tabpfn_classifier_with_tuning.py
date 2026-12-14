@@ -5,6 +5,8 @@ This example demonstrates how to calibrate and tune the predictions
 of a TabPFNClassifier with an eval_metric and tuning_config.
 """
 
+import os
+
 from sklearn.datasets import make_classification
 from sklearn.metrics import f1_score
 from sklearn.model_selection import StratifiedShuffleSplit
@@ -12,10 +14,12 @@ from sklearn.model_selection import StratifiedShuffleSplit
 from tabpfn import TabPFNClassifier
 
 MINORITY_FRAC = 0.04
+# FAST_TEST_MODE=1, set by the repo's example tests, shrinks the run to seconds.
+FAST_TEST_MODE = os.environ.get("FAST_TEST_MODE") == "1"
 
 # Generate an imbalanced dataset
 X, y = make_classification(
-    n_samples=3_000,
+    n_samples=400 if FAST_TEST_MODE else 3_000,
     n_features=4,
     n_classes=2,
     n_informative=4,

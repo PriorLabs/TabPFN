@@ -10,6 +10,7 @@ series on the model's batch dimension and runs one fused forward per estimator.
 This times that against the sequential fit + predict loop.
 """
 
+import os
 import time
 
 import numpy as np
@@ -18,7 +19,9 @@ import pandas as pd
 from tabpfn import TabPFNRegressor
 
 M4_HOURLY = "https://raw.githubusercontent.com/Mcompetitions/M4-methods/master/Dataset/Train/Hourly-train.csv"
-CONTEXT, HORIZON, N_SERIES = 400, 48, 20
+# FAST_TEST_MODE=1, set by the repo's example tests, shrinks the run to seconds.
+FAST_TEST_MODE = os.environ.get("FAST_TEST_MODE") == "1"
+CONTEXT, HORIZON, N_SERIES = (96, 48, 3) if FAST_TEST_MODE else (400, 48, 20)
 
 
 def smape(actual: np.ndarray, forecast: np.ndarray) -> float:
