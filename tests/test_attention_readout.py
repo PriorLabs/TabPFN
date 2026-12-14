@@ -70,13 +70,15 @@ def _estimator(
     *,
     fit_mode: FitMode = "fit_preprocessors",
     n_estimators: int = 2,
+    specs: ModelSpecs | None = None,
     **kwargs: object,
 ) -> TabPFNClassifier | TabPFNRegressor:
-    model, config = _architecture(version, task)
-    task_type = "multiclass" if task == "classifier" else "regression"
-    specs = ModelSpecs(
-        model, config, InferenceConfig.get_default(task_type, ModelVersion.V2_5)
-    )
+    if specs is None:
+        model, config = _architecture(version, task)
+        task_type = "multiclass" if task == "classifier" else "regression"
+        specs = ModelSpecs(
+            model, config, InferenceConfig.get_default(task_type, ModelVersion.V2_5)
+        )
     cls = TabPFNClassifier if task == "classifier" else TabPFNRegressor
     return cls(
         model_path=specs,
@@ -356,17 +358,28 @@ def test__get_attention_readout__constant_target_refit_does_not_reuse_old_fit() 
         reg.get_attention_readout(X_test)
 
 
-def test__get_attention_readout__concurrent_calls_do_not_interfere() -> None:
-    """The readout is a forward argument, not state on the shared model.
+@pytest.mark.parametrize("layer", ["decoder", "last_icl"])
+def test__get_attention_readout__concurrent_calls_do_not_interfere(layer: str) -> None:
+    """The readout is computed from each forward's own input, on no shared state.
 
-    A second readout call on the same fitted estimator, here nested in the first
-    call's forward as a stand-in for another thread, neither breaks the first call
-    nor changes which layer it returns.
+    Two estimators share one model object, as threads serving one fitted model do.
+    A readout call of the second, nested in the first one's ICL stage as a stand-in
+    for another thread, has other training labels, so other weights over as many
+    training rows. Neither call may break, or return the other one's weights.
     """
     X_train, y_train, X_test = _data("classifier")
     clf = _estimator("v3.5", "classifier").fit(X_train, y_train)
-    decoder_alone = clf.get_attention_readout(X_test, layer="decoder")
-    last_icl_alone = clf.get_attention_readout(X_test, layer="last_icl")
+    specs = clf.model_path
+    assert isinstance(specs, ModelSpecs)
+    other = _estimator("v3.5", "classifier", specs=specs).fit(
+        X_train, (y_train + 1) % N_CLASSES
+    )
+    first_icl_block = clf.executor_.model_caches[0].get_any().icl_blocks[0]
+    assert other.executor_.model_caches[0].get_any().icl_blocks[0] is first_icl_block
+
+    outer_alone = clf.get_attention_readout(X_test, layer=layer)
+    nested_alone = other.get_attention_readout(X_test, layer="last_icl")
+    assert not np.allclose(clf.get_attention_readout(X_test, "last_icl"), nested_alone)
 
     nested: list[np.ndarray] = []
     started: list[bool] = []
@@ -375,17 +388,16 @@ def test__get_attention_readout__concurrent_calls_do_not_interfere() -> None:
         # The nested call's own forward fires this hook too: run it only once.
         if not started:
             started.append(True)
-            nested.append(clf.get_attention_readout(X_test, layer="last_icl"))
+            nested.append(other.get_attention_readout(X_test, layer="last_icl"))
 
-    architecture = clf.executor_.model_caches[0].get_any()
-    handle = architecture.register_forward_pre_hook(other_caller, with_kwargs=True)
+    handle = first_icl_block.register_forward_pre_hook(other_caller)
     try:
-        decoder = clf.get_attention_readout(X_test, layer="decoder")
+        outer = clf.get_attention_readout(X_test, layer=layer)
     finally:
         handle.remove()
 
-    np.testing.assert_array_equal(decoder, decoder_alone)
-    np.testing.assert_array_equal(nested[0], last_icl_alone)
+    np.testing.assert_array_equal(outer, outer_alone)
+    np.testing.assert_array_equal(nested[0], nested_alone)
 
 
 def test__get_attention_readout__several_targets() -> None:

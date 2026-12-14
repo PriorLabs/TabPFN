@@ -7,15 +7,12 @@ helpers rebuild it from the same queries and keys, for inspection only.
 
 from __future__ import annotations
 
-import contextlib
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from torch import nn
 
     from tabpfn.architectures.kv_cache import KVCacheEntry, QuantizedKVCacheEntry
@@ -62,9 +59,10 @@ def head_averaged_attention_weights(
     # Scaled queries can exceed the fp16 range in the scores, so compute in fp32.
     # Casting the inputs is not enough: under an active autocast, einsum would
     # still run in fp16 and the scores could overflow to inf before the softmax.
+    dtype = torch.promote_types(q_BMHD.dtype, torch.float32)
     with torch.autocast(device_type=q_BMHD.device.type, enabled=False):
-        q_BMHD = q_BMHD.float()
-        k_BNJD = k_BNJD.float()
+        q_BMHD = q_BMHD.to(dtype)
+        k_BNJD = k_BNJD.to(dtype)
         heads_per_key = H // J
         weights_BMN = q_BMHD.new_zeros((B, M, N))
         # One head at a time keeps the peak memory at a few `(B, M, N)` tensors.
@@ -76,32 +74,21 @@ def head_averaged_attention_weights(
     return weights_BMN / H
 
 
-@contextlib.contextmanager
-def capture_icl_attention_weights(block: nn.Module) -> Iterator[list[torch.Tensor]]:
-    """Record the test-row attention weights of an ICL transformer block.
+def icl_block_attention_weights(
+    block: nn.Module,
+    x_BRE: torch.Tensor,
+    single_eval_pos: int,
+    *,
+    cached_kv: KVCacheEntry | QuantizedKVCacheEntry | None = None,
+) -> torch.Tensor:
+    """The `(B, M, N)` attention weights an ICL block puts on the train rows.
 
-    While active, every call of `block` appends the `(B, M, N)` weights its
-    attention puts on the train rows to the yielded list. `block` must have an
-    `icl_attention` with an `attention_weights` method and the pre-attention
-    `layernorm`, and take `(x_BRE, single_eval_pos, ...)` with an optional
-    `cached_kv` keyword, as the ICL blocks of TabPFN v3 and v3.5 do. The hook sees
-    the block's whole input, before the block chunks it to save memory.
+    Takes the block's own input, before it chunks it to save memory. `block` must
+    have an `icl_attention` with an `attention_weights` method and the
+    pre-attention `layernorm`, as the ICL blocks of TabPFN v3 and v3.5 do. The
+    architecture calls this from its forward, on that forward's own input, rather
+    than through a hook on the shared block, which concurrent forwards would fire.
     """
-    captured: list[torch.Tensor] = []
-
-    def hook(module: nn.Module, args: tuple, kwargs: dict[str, Any]) -> None:
-        x_BRE = args[0]
-        single_eval_pos = args[1] if len(args) > 1 else kwargs["single_eval_pos"]
-        captured.append(
-            module.icl_attention.attention_weights(
-                module.layernorm(x_BRE),
-                single_eval_pos,
-                cached_kv=kwargs.get("cached_kv"),
-            )
-        )
-
-    handle = block.register_forward_pre_hook(hook, with_kwargs=True)
-    try:
-        yield captured
-    finally:
-        handle.remove()
+    return block.icl_attention.attention_weights(
+        block.layernorm(x_BRE), single_eval_pos, cached_kv=cached_kv
+    )

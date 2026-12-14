@@ -62,9 +62,9 @@ from tabpfn.architectures.shared.attention_backends import (
     recorded_attention_backends,
 )
 from tabpfn.architectures.shared.attention_readout import (
-    capture_icl_attention_weights,
     dense_cached_keys,
     head_averaged_attention_weights,
+    icl_block_attention_weights,
 )
 from tabpfn.architectures.shared.chunked_evaluate import chunked_evaluate_maybe_inplace
 from tabpfn.architectures.shared.compile_utils import compile_when_enabled
@@ -712,9 +712,8 @@ class ManyClassDecoder(nn.Module):
         q_BMHD, train_keys_BNHD = self._project_queries(
             train_keys_BNHD, test_embeddings_BME
         )
-        scores_BHMN = torch.einsum("bmhd,bnhd->bhmn", q_BMHD, train_keys_BNHD).float()
-        scores_BHMN /= math.sqrt(self.head_dim)
-        return torch.softmax(scores_BHMN, dim=-1).mean(dim=1)
+        # Scores in at least fp32 with autocast off, as fp16 ones can overflow.
+        return head_averaged_attention_weights(q_BMHD, train_keys_BNHD)
 
 
 def _class_attention(
@@ -2432,10 +2431,14 @@ class TabPFNV3p5(Architecture):
             if self._icl_bf16
             else contextlib.nullcontext()
         )
-        with icl_autocast_ctx, self._icl_readout_context(readout) as icl_readout:
+        icl_readout: torch.Tensor | None = None
+        with icl_autocast_ctx:
             if kv_cache is not None and not kv_cache.is_empty():
                 # Cache path: no y_icl embedding; use cached K/V pairs
                 for layer_idx, block in enumerate(self.icl_blocks):
+                    icl_readout = self._last_icl_weights(
+                        readout, layer_idx, x_BRiD, 0, kv_cache.kv[layer_idx]
+                    )
                     x_BRiD, _ = block(
                         x_BRiD,
                         0,
@@ -2450,6 +2453,9 @@ class TabPFNV3p5(Architecture):
 
                 if return_kv_cache:
                     for layer_idx, block in enumerate(self.icl_blocks):
+                        icl_readout = self._last_icl_weights(
+                            readout, layer_idx, x_BRiD, num_train
+                        )
                         x_BRiD, kv_entry = block(
                             x_BRiD,
                             num_train,
@@ -2467,7 +2473,10 @@ class TabPFNV3p5(Architecture):
                         )
                         kv_out[layer_idx] = kv_entry
                 else:
-                    for block in self.icl_blocks:
+                    for layer_idx, block in enumerate(self.icl_blocks):
+                        icl_readout = self._last_icl_weights(
+                            readout, layer_idx, x_BRiD, num_train
+                        )
                         if performance_options.force_recompute_layer:
                             x_BRiD, _ = torch.utils.checkpoint.checkpoint(
                                 block,
@@ -2582,19 +2591,32 @@ class TabPFNV3p5(Architecture):
                     train_keys, test_emb
                 ).transpose(0, 1)
             elif readout == "last_icl":
-                output["attention_readout"] = icl_readout[0].transpose(0, 1)
+                assert icl_readout is not None
+                output["attention_readout"] = icl_readout.transpose(0, 1)
 
         if return_kv_cache:
             return output, built_cache
         return output
 
-    def _icl_readout_context(
-        self, readout: AttentionReadout | None
-    ) -> contextlib.AbstractContextManager[list[torch.Tensor]]:
-        """Records the last ICL block's attention weights if `readout` asks for them."""
-        if readout == "last_icl":
-            return capture_icl_attention_weights(self.icl_blocks[-1])
-        return contextlib.nullcontext([])
+    def _last_icl_weights(
+        self,
+        readout: AttentionReadout | None,
+        layer_idx: int,
+        x_BRiD: torch.Tensor,
+        single_eval_pos: int,
+        cached_kv: KVCacheEntry | QuantizedKVCacheEntry | None = None,
+    ) -> torch.Tensor | None:
+        """The last ICL block's attention weights, from its input, if asked for.
+
+        Returns None for every other block, so assigning it in the block loop leaves
+        the last block's weights. Computed from this forward's own input rather than
+        by a hook on the shared block, which concurrent forwards would also fire.
+        """
+        if readout != "last_icl" or layer_idx != len(self.icl_blocks) - 1:
+            return None
+        return icl_block_attention_weights(
+            self.icl_blocks[layer_idx], x_BRiD, single_eval_pos, cached_kv=cached_kv
+        )
 
     @override
     def get_default_performance_options(self) -> PerformanceOptions:
