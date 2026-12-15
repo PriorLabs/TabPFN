@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Literal
 from typing_extensions import override
 
@@ -171,6 +172,12 @@ class AdaptiveQuantileTransformer(QuantileTransformer):
         if sklearn_version < parse_version("1.10"):
             super()._dense_fit(X, random_state)
             return
+        if self.ignore_implicit_zeros:
+            warnings.warn(
+                "'ignore_implicit_zeros' takes effect only with"
+                " sparse matrix. This parameter has no effect.",
+                stacklevel=2,
+            )
         if self.subsample is not None and self.subsample < X.shape[0]:
             X = resample(
                 X, replace=False, n_samples=self.subsample, random_state=random_state
