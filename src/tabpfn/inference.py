@@ -187,7 +187,7 @@ def _prepare_member_inputs(
     """
     X, y = _prepare_model_inputs(
         device,
-        force_inference_dtype,
+        _preprocessing_dtype(force_inference_dtype),
         member.X_train,
         X_test,
         member.y_train,
@@ -206,9 +206,23 @@ def _prepare_member_inputs(
         compute_device=device,
     )
     if force_inference_dtype is not None:
-        # A step may compute and return float32 under a lower precision.
         X = X.type(force_inference_dtype)
+        y = y.type(force_inference_dtype)
     return X, y, feature_schema.indices_for(FeatureModality.CATEGORICAL)
+
+
+def _preprocessing_dtype(force_inference_dtype: torch.dtype | None) -> torch.dtype:
+    """The dtype the GPU preprocessing reads the rows in.
+
+    bfloat16 rows go in as float32: bfloat16 keeps only 8 significant bits, and
+    numpy, which the row-hashing step uses, has no bfloat16. float16 rows stay
+    float16: a feature too large for float16 turns NaN in its preprocessing, which
+    the model imputes, but preprocessed in float32 it reaches the model finite and
+    overflows its float16 forward.
+    """
+    if force_inference_dtype in (None, torch.bfloat16):
+        return torch.float32
+    return force_inference_dtype
 
 
 def _member_rows(
@@ -1728,7 +1742,7 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
         """
         members = [self.ensemble_members[i] for i in self.cache_groups[cache_index]]
         model = self.model_caches[members[0].config._model_index].get(device)
-        dtype = self.force_inference_dtype or torch.float32
+        dtype = _preprocessing_dtype(self.force_inference_dtype)
 
         xs: list[torch.Tensor] = []
         ys: list[torch.Tensor] = []
@@ -1748,9 +1762,6 @@ class InferenceEngineExplicitKVCache(MultiDeviceInferenceEngine):
                 use_fitted_cache=True,
                 feature_schema=member.feature_schema,
             )
-            # Cast post-preproc tensors back to force_inference_dtype if set —
-            # GPU preprocessing may emit fp32 internally (SVD/quantile for
-            # numerical stability) even under a fp16 run.
             if self.force_inference_dtype is not None:
                 X_test_tensor = X_test_tensor.type(self.force_inference_dtype)
                 y_train = y_train.type(self.force_inference_dtype)
