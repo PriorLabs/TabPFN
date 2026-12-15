@@ -2059,7 +2059,7 @@ def _model_input_device(
     """
     if "x_host" not in _forward_parameters(model) or device.type == "cpu":
         return device
-    dtype = force_inference_dtype if force_inference_dtype else torch.float32
+    dtype = _preprocessing_dtype(force_inference_dtype)
     num_columns = X_train.shape[1] if len(X_train) else X_test.shape[1]
     nbytes = (len(X_train) + len(X_test)) * num_columns * dtype.itemsize
     if nbytes >= settings.tabpfn.host_model_input_min_bytes:

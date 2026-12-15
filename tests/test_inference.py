@@ -1602,6 +1602,26 @@ def test__model_input_device__large_input_of_a_host_input_model__stays_on_the_ho
     assert actual == torch.device(expected)
 
 
+@pytest.mark.parametrize(
+    ("force_inference_dtype", "expected"),
+    [(None, "cpu"), (torch.bfloat16, "cpu"), (torch.float16, "cuda")],
+)
+def test__model_input_device__forced_dtype__sizes_the_table_it_builds(
+    force_inference_dtype: torch.dtype | None,
+    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bfloat16 run builds its table in float32, so it is sized at 4 bytes."""
+    X_train, X_test = np.zeros((30, 4)), np.zeros((5, 4))
+    monkeypatch.setattr(settings.tabpfn, "host_model_input_min_bytes", 35 * 4 * 4)
+
+    actual = _model_input_device(
+        _HostInputModel(), torch.device("cuda"), X_train, X_test, force_inference_dtype
+    )
+
+    assert actual == torch.device(expected)
+
+
 @pytest.mark.parametrize(("device", "expected"), [("cuda", True), ("mps", False)])
 def test__builds_member_by_member__mps__keeps_the_default_build(
     device: str, *, expected: bool, monkeypatch: pytest.MonkeyPatch
