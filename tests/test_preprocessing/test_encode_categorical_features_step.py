@@ -12,7 +12,9 @@ import numpy as np
 import pytest
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder
+from sklearn.utils.fixes import parse_version
 
+from tabpfn.misc._sklearn_compat import sklearn_version
 from tabpfn.preprocessing import pipeline_interface
 from tabpfn.preprocessing.datamodel import (
     Feature,
@@ -681,7 +683,11 @@ def test__encode_categorical__ordinal__step_output_matches_column_transformer() 
     reference = _plain_column_transformer(X, cat_indices).fit_transform(X)
 
     np.testing.assert_array_equal(result.X, reference)
-    assert np.isfortran(result.X) == np.isfortran(reference)
+    # scikit-learn 1.10's ColumnTransformer returns Fortran order where earlier
+    # versions return C order. The SVD step pins its own input layout, so only the
+    # values must match there.
+    if sklearn_version < parse_version("1.10"):
+        assert np.isfortran(result.X) == np.isfortran(reference)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
