@@ -8,7 +8,7 @@ This file is intended to be vendored in your project if you do not want to depen
 Be aware that depending on `sklearn-compat` does not add any additional dependencies:
 we are only depending on `scikit-learn`.
 
-Version: 0.1.4
+Version: 0.1.7
 """
 
 from __future__ import annotations
@@ -24,7 +24,44 @@ from typing import Callable, Literal
 import sklearn
 from sklearn.utils.fixes import parse_version
 
-sklearn_version = parse_version(parse_version(sklearn.__version__).base_version)
+# `packaging.version.Version`, without adding a `packaging` dependency
+_BaseVersion = type(parse_version("1.0"))
+
+
+class _SklearnVersion(_BaseVersion):
+    """Version of the installed scikit-learn, comparable with plain strings.
+
+    Version strings compare lexicographically: `"1.10.0" < "1.4"` is True, which
+    broke maintained libraries (e.g. mlxtend 0.25.0) as soon as scikit-learn 1.10
+    was installed. Comparing against `sklearn_version` is always semantic, even
+    with the `sklearn_version < "1.4"` spelling.
+    """
+
+    __hash__ = _BaseVersion.__hash__  # defining `__eq__` below would drop it
+
+    def _coerce(self, other):
+        return parse_version(other) if isinstance(other, str) else other
+
+    def __lt__(self, other):
+        return super().__lt__(self._coerce(other))
+
+    def __le__(self, other):
+        return super().__le__(self._coerce(other))
+
+    def __gt__(self, other):
+        return super().__gt__(self._coerce(other))
+
+    def __ge__(self, other):
+        return super().__ge__(self._coerce(other))
+
+    def __eq__(self, other):
+        return super().__eq__(self._coerce(other))
+
+    def __ne__(self, other):
+        return super().__ne__(self._coerce(other))
+
+
+sklearn_version = _SklearnVersion(parse_version(sklearn.__version__).base_version)
 
 
 ########################################################################################
@@ -944,7 +981,7 @@ if sklearn_version < parse_version("1.8"):
         _check_targets as _check_targets_without_weights,
     )
 
-    def _check_targets(y_true, y_pred, sample_weight=None):
+    def _check_targets(y_true, y_pred, sample_weight=None, xp=None, device=None):
         """Check that y_true and y_pred belong to the same classification task.
 
         This converts multiclass or binary types to a common shape, and raises a
@@ -963,11 +1000,21 @@ if sklearn_version < parse_version("1.8"):
 
         sample_weight : array-like, default=None
 
+        xp : module, default=None
+            Ignored: only used by scikit-learn >= 1.10, kept for a stable signature.
+
+        device : device, default=None
+            Ignored: only used by scikit-learn >= 1.10, kept for a stable signature.
+
         Returns
         -------
         type_true : one of {'multilabel-indicator', 'multiclass', 'binary'}
             The type of the true target data, as output by
             ``utils.multiclass.type_of_target``.
+
+        unique_labels : array
+            An ordered array of unique labels occurring either in `y_true`,
+            `y_pred` or both.
 
         y_true : array or indicator matrix
 
@@ -975,28 +1022,197 @@ if sklearn_version < parse_version("1.8"):
 
         sample_weight : array or None
         """
+        from sklearn.utils.multiclass import unique_labels
         from sklearn.utils.validation import (
-            check_consistent_length,
             _check_sample_weight,
+            check_consistent_length,
         )
 
         y_type, y_true, y_pred = _check_targets_without_weights(y_true, y_pred)
+        labels = unique_labels(y_true, y_pred)
 
         if sample_weight is not None:
             check_consistent_length(y_true, y_pred, sample_weight)
             sample_weight = _check_sample_weight(sample_weight, y_true)
-        return y_type, y_true, y_pred, sample_weight
+        return y_type, labels, y_true, y_pred, sample_weight
 
 else:
     from sklearn.utils._dataframe import (
         is_df_or_series,  # noqa: F401
         is_pandas_df_or_series,  # noqa: F401
-        is_pandas_df,  # noqa: F401
-        is_pyarrow_data,  # noqa: F401
-        is_polars_df_or_series,  # noqa: F401
         is_polars_df,  # noqa: F401
+        is_polars_df_or_series,  # noqa: F401
+        is_pyarrow_data,  # noqa: F401
     )
-    from sklearn.metrics._classification import _check_targets  # noqa: F401
+
+    if sklearn_version < parse_version("1.9"):
+        from sklearn.metrics._classification import (
+            _check_targets as _check_targets_without_labels,
+        )
+
+        def _check_targets(y_true, y_pred, sample_weight=None, xp=None, device=None):
+            """Check that y_true and y_pred belong to the same classification task.
+
+            In scikit-learn 1.9, `_check_targets` started returning an additional
+            `unique_labels` value as its second element. We backport that behavior
+            so that the function always returns 5 values
+            `(y_type, unique_labels, y_true, y_pred, sample_weight)`.
+
+            `xp` and `device` were added in scikit-learn 1.10 and are ignored here.
+            """
+            from sklearn.utils.multiclass import unique_labels
+
+            y_type, y_true, y_pred, sample_weight = _check_targets_without_labels(
+                y_true, y_pred, sample_weight=sample_weight
+            )
+            labels = unique_labels(y_true, y_pred)
+            return y_type, labels, y_true, y_pred, sample_weight
+
+    else:
+        from sklearn.metrics._classification import (
+            _check_targets as _sklearn_check_targets,
+        )
+
+        def _check_targets(y_true, y_pred, sample_weight=None, xp=None, device=None):
+            """Check that y_true and y_pred belong to the same classification task.
+
+            `xp` and `device` were added in scikit-learn 1.10. They are forwarded
+            when supported and ignored otherwise, such that the signature is the same
+            for all the supported scikit-learn versions.
+            """
+            kwargs = {"sample_weight": sample_weight}
+            if sklearn_version >= parse_version("1.10"):
+                kwargs.update(xp=xp, device=device)
+            return _sklearn_check_targets(y_true, y_pred, **kwargs)
+
+    try:
+        # `is_pandas_df` is being removed from `sklearn.utils._dataframe` in favor of
+        # `narwhals.dependencies.is_pandas_dataframe` (scikit-learn PR #34089). At the
+        # time of writing this lands in a release *after* 1.9, so we rely on feature
+        # detection rather than a version check: import it while it is still available
+        # and fall back to a dependency-free backport once it is gone.
+        from sklearn.utils._dataframe import is_pandas_df  # noqa: F401
+    except ImportError:
+
+        def is_pandas_df(X):
+            """Return True if the X is a pandas dataframe."""
+            try:
+                pd = sys.modules["pandas"]
+            except KeyError:
+                return False
+            return isinstance(X, pd.DataFrame)
+
+
+########################################################################################
+# Upgrading for scikit-learn 1.9
+########################################################################################
+
+
+def _convert_container(
+    container,
+    constructor_name,
+    columns_name=None,
+    dtype=None,
+    minversion=None,
+    categorical_feature_names=None,
+    column_names=None,
+):
+    """Convert a container to a specific array-like, with backward compatibility.
+
+    This is a thin wrapper around ``sklearn.utils._testing._convert_container`` that
+    smooths out two breaking changes introduced in scikit-learn 1.9:
+
+    - the ``"dataframe"`` value of ``constructor_name`` was renamed to ``"pandas"``;
+    - the ``columns_name`` parameter was renamed to ``column_names``.
+
+    Both the old and new spellings are accepted here regardless of the installed
+    scikit-learn version. See the original scikit-learn documentation for the full
+    list of supported parameters and ``constructor_name`` values.
+    """
+    from sklearn.utils._testing import _convert_container as _sklearn_convert_container
+
+    # In scikit-learn 1.9, the "dataframe" constructor name was renamed to "pandas".
+    # Older versions only recognize "dataframe" (and silently return `None` for an
+    # unknown name), so we map to the spelling supported by the installed version.
+    if constructor_name in ("dataframe", "pandas"):
+        if sklearn_version < parse_version("1.9"):
+            constructor_name = "dataframe"
+        else:
+            constructor_name = "pandas"
+
+    # In scikit-learn 1.9, the `columns_name` parameter was renamed to `column_names`.
+    if columns_name is not None and column_names is not None:
+        raise TypeError("Provide either `columns_name` or `column_names`, not both.")
+    names = column_names if column_names is not None else columns_name
+
+    params = inspect.signature(_sklearn_convert_container).parameters
+    kwargs = {}
+    if "column_names" in params:
+        kwargs["column_names"] = names
+    elif "columns_name" in params:
+        kwargs["columns_name"] = names
+    for key, value in (
+        ("dtype", dtype),
+        ("minversion", minversion),
+        ("categorical_feature_names", categorical_feature_names),
+    ):
+        if key in params:
+            kwargs[key] = value
+
+    return _sklearn_convert_container(container, constructor_name, **kwargs)
+
+
+########################################################################################
+# Upgrading for scikit-learn 1.10
+########################################################################################
+
+
+if sklearn_version >= parse_version("1.10"):
+    from sklearn.utils._array_api import array_device  # noqa: F401
+    from sklearn.utils.fixes import _is_gil_enabled  # noqa: F401
+    from sklearn.utils.metadata_routing import AutoRequestMixin  # noqa: F401
+
+else:
+    try:
+        from sklearn.utils._array_api import device as _sklearn_device
+    except ImportError:  # scikit-learn 1.2 has no array API helpers yet
+        _sklearn_device = None
+
+    def array_device(*array_list, remove_none=True, remove_types=(str, list, tuple)):
+        """Return the hardware device the arrays reside on.
+
+        `device` was renamed to `array_device` in scikit-learn 1.10, and it only
+        accepted a single array before scikit-learn 1.5.
+        """
+        arrays = [
+            array
+            for array in array_list
+            if not isinstance(array, remove_types)
+            and (array is not None or not remove_none)
+        ]
+        if not arrays:
+            return None
+        if _sklearn_device is None:
+            return getattr(arrays[0], "device", None)
+        devices = [_sklearn_device(array) for array in arrays]
+        if any(other != devices[0] for other in devices[1:]):
+            raise ValueError(f"Input arrays use different devices: {devices}")
+        return devices[0]
+
+    def _is_gil_enabled():
+        """Return whether the GIL is enabled.
+
+        `_is_gil_enabled` was added to `sklearn.utils.fixes` in scikit-learn 1.10.
+        """
+        return getattr(sys, "_is_gil_enabled", lambda: True)()
+
+    class AutoRequestMixin:
+        """Mix in to auto-request metadata, a no-op before scikit-learn 1.10.
+
+        `AutoRequestMixin` was added in scikit-learn 1.10. Inheriting from this
+        no-op version keeps a single class definition across versions; there is
+        nothing to auto-request on older versions.
+        """
 
 
 ########################################################################################

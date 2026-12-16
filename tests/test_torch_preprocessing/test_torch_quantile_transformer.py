@@ -7,7 +7,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
-from sklearn.preprocessing import QuantileTransformer
 
 from tabpfn.preprocessing.datamodel import Feature, FeatureModality, FeatureSchema
 from tabpfn.preprocessing.steps.adaptive_quantile_transformer import (
@@ -22,7 +21,7 @@ from tabpfn.preprocessing.torch import (
 
 
 class TestTorchQuantileTransformerSklearnEquivalence:
-    """Tests for sklearn equivalence of TorchQuantileTransformer."""
+    """TorchQuantileTransformer matches the CPU AdaptiveQuantileTransformer."""
 
     @pytest.mark.parametrize(
         ("n_samples", "n_features", "n_quantiles"),
@@ -47,7 +46,7 @@ class TestTorchQuantileTransformerSklearnEquivalence:
         x_torch = torch.from_numpy(x_np)
 
         # Sklearn transformer
-        sklearn_qt = QuantileTransformer(
+        sklearn_qt = AdaptiveQuantileTransformer(
             n_quantiles=n_quantiles, output_distribution="uniform", random_state=42
         )
         sklearn_result = sklearn_qt.fit_transform(x_np)
@@ -101,7 +100,7 @@ class TestTorchQuantileTransformerSklearnEquivalence:
         x_torch = torch.from_numpy(x_np)
 
         # Sklearn transformer
-        sklearn_qt = QuantileTransformer(
+        sklearn_qt = AdaptiveQuantileTransformer(
             n_quantiles=n_quantiles, output_distribution="uniform", random_state=42
         )
         sklearn_result = sklearn_qt.fit_transform(x_np)
