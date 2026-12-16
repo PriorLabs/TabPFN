@@ -662,6 +662,99 @@ def test__prepare_member_inputs__forced_dtype__holds_after_gpu_preprocessing() -
     assert y.dtype == torch.float16
 
 
+@pytest.mark.parametrize(
+    ("force_inference_dtype", "preprocessing_dtype"),
+    [
+        (None, torch.float32),
+        (torch.bfloat16, torch.float32),
+        (torch.float16, torch.float16),
+        (torch.float64, torch.float64),
+    ],
+)
+def test__prepare_member_inputs__forced_dtype__gpu_preprocessing_dtype(
+    force_inference_dtype: torch.dtype | None, preprocessing_dtype: torch.dtype
+) -> None:
+    received: list[Tensor] = []
+
+    def recording_pipeline(X: Tensor, feature_schema: FeatureSchema, **_: Any) -> Any:
+        received.append(X.clone())
+        return types.SimpleNamespace(x=X, feature_schema=feature_schema)
+
+    # Distinct in float32, equal once rounded to bfloat16.
+    X_train = np.array([[1000.0], [1001.0], [1002.0]], dtype=np.float32)
+    member = types.SimpleNamespace(
+        X_train=X_train,
+        y_train=np.zeros(3),
+        gpu_preprocessor=recording_pipeline,
+        feature_schema=FeatureSchema.from_only_categorical_indices([], 1),
+    )
+
+    X, y, _ = _prepare_member_inputs(
+        member,  # type: ignore[arg-type]
+        np.empty((0, 1), np.float32),
+        torch.device("cpu"),
+        force_inference_dtype,
+        _DeviceInputModel(),
+    )
+
+    assert received[0].dtype == preprocessing_dtype
+    torch.testing.assert_close(
+        received[0][:, 0], torch.as_tensor(X_train).to(preprocessing_dtype)
+    )
+    assert X.dtype == y.dtype == (force_inference_dtype or torch.float32)
+
+
+@pytest.mark.parametrize(
+    "engine_cls",
+    [
+        InferenceEngineOnDemand,
+        InferenceEngineCachePreprocessing,
+        InferenceEngineExplicitKVCache,
+    ],
+)
+def test__engines__bfloat16__run_the_gpu_preprocessing_with_fingerprints(
+    engine_cls: type[MultiDeviceInferenceEngine],
+) -> None:
+    rng = default_rng(seed=0)
+    n_train, n_features = 30, 4
+    X_train = rng.standard_normal(size=(n_train, n_features))
+    y_train = rng.integers(low=0, high=2, size=(n_train, 1))
+    X_test = rng.standard_normal(size=(5, n_features))
+    ensemble_preprocessor = TabPFNEnsemblePreprocessor(
+        configs=_create_test_ensemble_configs(n_configs=2, n_classes=2, num_models=1),
+        n_samples=n_train,
+        feature_schema=FeatureSchema.from_only_categorical_indices([], n_features),
+        random_state=rng,
+        n_preprocessing_jobs=1,
+        enable_gpu_preprocessing=True,
+        keep_fitted_cache=engine_cls is InferenceEngineExplicitKVCache,
+    )
+    kwargs_by_engine: dict[type, dict[str, Any]] = {
+        InferenceEngineOnDemand: {},
+        InferenceEngineCachePreprocessing: {"inference_mode": True},
+        InferenceEngineExplicitKVCache: {"autocast": False, "task_type": "multiclass"},
+    }
+    engine = engine_cls(
+        X_train,
+        y_train,
+        ensemble_preprocessor=ensemble_preprocessor,
+        models=[_TestModelWithKVCache()],
+        devices=[torch.device("cpu")],
+        dtype_byte_size=2,
+        force_inference_dtype=torch.bfloat16,
+        save_peak_mem=True,
+        **kwargs_by_engine[engine_cls],
+    )
+
+    outputs = list(engine.iter_outputs(X_test, autocast=False, task_type="multiclass"))
+
+    assert len(outputs) == 2
+    for output, _ in outputs:
+        assert isinstance(output, Tensor)
+        assert output.dtype == torch.bfloat16
+        assert torch.isfinite(output).all()
+
+
 def test__explicit_kv_cache__outlier_removal__fits_a_block_of_columns_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1505,6 +1598,26 @@ def test__model_input_device__large_input_of_a_host_input_model__stays_on_the_ho
     X_train, X_test = np.zeros((30, 4)), np.zeros((5, 4))
 
     actual = _model_input_device(model, torch.device(device), X_train, X_test, None)
+
+    assert actual == torch.device(expected)
+
+
+@pytest.mark.parametrize(
+    ("force_inference_dtype", "expected"),
+    [(None, "cpu"), (torch.bfloat16, "cpu"), (torch.float16, "cuda")],
+)
+def test__model_input_device__forced_dtype__sizes_the_table_it_builds(
+    force_inference_dtype: torch.dtype | None,
+    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bfloat16 run builds its table in float32, so it is sized at 4 bytes."""
+    X_train, X_test = np.zeros((30, 4)), np.zeros((5, 4))
+    monkeypatch.setattr(settings.tabpfn, "host_model_input_min_bytes", 35 * 4 * 4)
+
+    actual = _model_input_device(
+        _HostInputModel(), torch.device("cuda"), X_train, X_test, force_inference_dtype
+    )
 
     assert actual == torch.device(expected)
 
