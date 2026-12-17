@@ -279,6 +279,46 @@ jobs:
       - *save-hf-cache
 
   # -------------------------------------------------------------------
+  # Examples (every script in examples/, in fast mode)
+  # -------------------------------------------------------------------
+  test_examples:
+    name: Test Examples
+    needs: check_python_linting
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      TABPFN_TOKEN: ${{ secrets.TABPFN_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.3.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@eac588ad8def6316056a12d4907a9d4d84ff7a3b # v7.3.0
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        # benchmarking_tabpfn.py compares against XGBoost.
+        run: |
+          uv sync --group ci --resolution highest
+          uv pip install xgboost
+
+      - *restore-hf-cache
+      - *restore-model-cache
+      - *download-models
+
+      - name: Run examples
+        run: uv run --no-sync pytest tests/test_examples.py --run-examples -v -ra --durations=0
+
+      - *save-hf-cache
+
+  # -------------------------------------------------------------------
   # First Party Packages
   # -------------------------------------------------------------------
 

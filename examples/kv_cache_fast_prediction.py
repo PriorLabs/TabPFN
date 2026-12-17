@@ -13,6 +13,7 @@ Implications:
   • Benefit grows with train size and repeated inference (CV folds, batch eval, etc.).
 """
 
+import os
 import time
 
 from sklearn.datasets import make_classification
@@ -21,8 +22,16 @@ from sklearn.model_selection import train_test_split
 
 from tabpfn import TabPFNClassifier
 
+# FAST_TEST_MODE=1, set by the repo's example tests, shrinks the run to seconds.
+FAST_TEST_MODE = os.environ.get("FAST_TEST_MODE") == "1"
+
 # Load data
-X, y = make_classification(n_samples=5000, n_features=20, random_state=42, n_classes=2)
+X, y = make_classification(
+    n_samples=1000 if FAST_TEST_MODE else 5000,
+    n_features=20,
+    random_state=42,
+    n_classes=2,
+)
 
 X_train, X_test, y_train, y_test = train_test_split(
     X, y, test_size=0.05, random_state=42, stratify=y

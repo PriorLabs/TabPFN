@@ -17,6 +17,15 @@ from tabpfn.constants import ModelVersion
 from tabpfn.settings import settings
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--run-examples",
+        action="store_true",
+        default=False,
+        help="Run example scripts in examples/ via tests/test_examples.py.",
+    )
+
+
 @pytest.fixture(autouse=True, scope="session")
 def default_to_fast_model() -> None:
     """Run tests that do not pin a version on the fast TabPFN-3.5 checkpoint.

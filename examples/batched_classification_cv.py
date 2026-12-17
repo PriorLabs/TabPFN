@@ -8,6 +8,7 @@ exactly what `predict_proba_batched` requires, so the whole CV run collapses
 into one fused forward per estimator instead of one per fold.
 """
 
+import os
 import time
 
 import numpy as np
@@ -17,9 +18,13 @@ from sklearn.model_selection import StratifiedKFold
 
 from tabpfn import TabPFNClassifier
 
-N_FOLDS = 5
+# FAST_TEST_MODE=1, set by the repo's example tests, shrinks the run to seconds.
+FAST_TEST_MODE = os.environ.get("FAST_TEST_MODE") == "1"
+N_FOLDS = 3 if FAST_TEST_MODE else 5
 
 X, y = load_breast_cancer(return_X_y=True)
+if FAST_TEST_MODE:
+    X, y = X[:150], y[:150]
 # Trim to a multiple of N_FOLDS so every fold has an identical shape; ragged
 # batches are rejected rather than padded, since padding would feed the model
 # fake context rows.

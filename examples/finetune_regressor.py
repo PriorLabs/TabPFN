@@ -14,6 +14,7 @@ import logging
 import os
 import warnings
 
+import pandas as pd
 import sklearn.datasets
 import torch
 import torch.distributed as dist
@@ -66,6 +67,17 @@ EARLY_STOPPING_PATIENCE = 15
 # Reproducibility
 RANDOM_STATE = 0
 
+# FAST_TEST_MODE=1, set by the repo's example tests, runs a tiny configuration on
+# synthetic data that finishes in seconds, on CPU when there is no GPU.
+FAST_TEST_MODE = os.environ.get("FAST_TEST_MODE") == "1"
+if FAST_TEST_MODE:
+    NUM_EPOCHS = 1
+    N_FINETUNE_CTX_PLUS_QUERY_SAMPLES = 200
+    NUM_ESTIMATORS_FINETUNE = 1
+    NUM_ESTIMATORS_VALIDATION = 1
+    NUM_ESTIMATORS_FINAL_INFERENCE = 1
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
 
 def main() -> None:
     is_main_process = int(os.environ.get("LOCAL_RANK", "0")) == 0
@@ -76,13 +88,19 @@ def main() -> None:
     # other ranks then read it from the warm sklearn cache — otherwise every
     # rank would download it, and not all sklearn fetchers write their cache
     # atomically.
-    with main_process_first():
-        data = sklearn.datasets.fetch_openml(
-            data_id=42225, as_frame=True, parser="auto"
+    if FAST_TEST_MODE:
+        X, y = sklearn.datasets.make_regression(
+            n_samples=500, n_features=9, random_state=RANDOM_STATE
         )
+        X_all, y_all = pd.DataFrame(X), pd.Series(y)
+    else:
+        with main_process_first():
+            data = sklearn.datasets.fetch_openml(
+                data_id=42225, as_frame=True, parser="auto"
+            )
 
-    X_all = data.data
-    y_all = data.target
+        X_all = data.data
+        y_all = data.target
 
     X_train, X_test, y_train, y_test = train_test_split(
         X_all, y_all, test_size=0.1, random_state=RANDOM_STATE
@@ -96,7 +114,7 @@ def main() -> None:
 
         # 2. Initial model evaluation on test set
         base_reg = TabPFNRegressor(
-            device=[f"cuda:{i}" for i in range(torch.cuda.device_count())],
+            device=[f"cuda:{i}" for i in range(torch.cuda.device_count())] or DEVICE,
             n_estimators=NUM_ESTIMATORS_FINAL_INFERENCE,
             ignore_pretraining_limits=True,
         )
@@ -122,7 +140,7 @@ def main() -> None:
     # .  from tabpfn.finetuning.logging import WandbLogger
     #   experiment_logger=WandbLogger(project="my-project", run_name="my-run", entity="my-entity")
     finetuned_reg = FinetunedTabPFNRegressor(
-        device="cuda",
+        device=DEVICE,
         epochs=NUM_EPOCHS,
         learning_rate=LEARNING_RATE,
         lr_warmup_only=True,
@@ -153,7 +171,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    if not torch.cuda.is_available():
+    if not FAST_TEST_MODE and not torch.cuda.is_available():
         raise RuntimeError(
             "CUDA is not available. Please run the script on a CUDA-enabled GPU."
         )

@@ -12,6 +12,8 @@ downstream loss back through ``fit_with_differentiable_input`` into the prompt
 tensors. The example runs on CPU but is considerably faster on a CUDA GPU.
 """
 
+import os
+
 import numpy as np
 import torch
 from sklearn.datasets import make_classification
@@ -55,12 +57,16 @@ def eval_test(
         return loss_sum, res_accuracy
 
 
+# FAST_TEST_MODE=1, set by the repo's example tests, shrinks the run to seconds.
+FAST_TEST_MODE = os.environ.get("FAST_TEST_MODE") == "1"
+
+
 def main() -> None:
     n_prompt_samples = 200  # samples used for prompt tuning
-    n_total_samples = 2000  # total samples
+    n_total_samples = 700 if FAST_TEST_MODE else 2000  # total samples
     n_classes = 3
     n_features = 20
-    do_epochs = 5
+    do_epochs = 1 if FAST_TEST_MODE else 5
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     print(f"Device: {device}")

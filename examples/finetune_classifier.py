@@ -63,6 +63,17 @@ NUM_ESTIMATORS_FINAL_INFERENCE = 4
 # Reproducibility
 RANDOM_STATE = 0
 
+# FAST_TEST_MODE=1, set by the repo's example tests, runs a tiny configuration on
+# synthetic data that finishes in seconds, on CPU when there is no GPU.
+FAST_TEST_MODE = os.environ.get("FAST_TEST_MODE") == "1"
+if FAST_TEST_MODE:
+    NUM_EPOCHS = 1
+    N_FINETUNE_CTX_PLUS_QUERY_SAMPLES = 200
+    NUM_ESTIMATORS_FINETUNE = 1
+    NUM_ESTIMATORS_VALIDATION = 1
+    NUM_ESTIMATORS_FINAL_INFERENCE = 1
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
 
 def calculate_roc_auc(y_true: np.ndarray, y_pred_proba: np.ndarray) -> float:
     """Calculate ROC AUC with binary vs. multiclass handling."""
@@ -80,18 +91,23 @@ def main() -> None:
     # other ranks then read it from the warm sklearn cache — otherwise every
     # rank would download it, and not all sklearn fetchers write their cache
     # atomically.
-    with main_process_first():
-        data = sklearn.datasets.fetch_openml(
-            data_id=44129, as_frame=True, parser="auto"
+    if FAST_TEST_MODE:
+        X_all, y_all = sklearn.datasets.make_classification(
+            n_samples=500, n_features=24, random_state=RANDOM_STATE
         )
+    else:
+        with main_process_first():
+            data = sklearn.datasets.fetch_openml(
+                data_id=44129, as_frame=True, parser="auto"
+            )
 
-    _, X_all, _, y_all = train_test_split(
-        data.data,
-        data.target,
-        test_size=100_000,
-        random_state=RANDOM_STATE,
-        stratify=data.target,
-    )
+        _, X_all, _, y_all = train_test_split(
+            data.data,
+            data.target,
+            test_size=100_000,
+            random_state=RANDOM_STATE,
+            stratify=data.target,
+        )
 
     X_train, X_test, y_train, y_test = train_test_split(
         X_all, y_all, test_size=0.1, random_state=RANDOM_STATE, stratify=y_all
@@ -105,7 +121,7 @@ def main() -> None:
 
         # 2. Initial model evaluation on test set
         base_clf = TabPFNClassifier(
-            device=[f"cuda:{i}" for i in range(torch.cuda.device_count())],
+            device=[f"cuda:{i}" for i in range(torch.cuda.device_count())] or DEVICE,
             n_estimators=NUM_ESTIMATORS_FINAL_INFERENCE,
             ignore_pretraining_limits=True,
             random_state=RANDOM_STATE,
@@ -132,7 +148,7 @@ def main() -> None:
     # .  from tabpfn.finetuning.logging import WandbLogger
     #   experiment_logger=WandbLogger(project="my-project", run_name="my-run", entity="my-entity")
     finetuned_clf = FinetunedTabPFNClassifier(
-        device="cuda",
+        device=DEVICE,
         epochs=NUM_EPOCHS,
         learning_rate=LEARNING_RATE,
         lr_warmup_only=True,
@@ -164,7 +180,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    if not torch.cuda.is_available():
+    if not FAST_TEST_MODE and not torch.cuda.is_available():
         raise RuntimeError(
             "CUDA is not available. Please run the script on a CUDA-enabled GPU."
         )

@@ -12,6 +12,8 @@ This does not touch the softmax_temperature of individual ensemble members.
 [tabpfn.inference_tuning.RegressorEvalMetrics][] for the full set of options.
 """
 
+import os
+
 import numpy as np
 import torch
 from sklearn.datasets import make_friedman1
@@ -23,7 +25,12 @@ from tabpfn.inference_tuning import (
     compute_regression_metric_to_minimize,
 )
 
-X, y = make_friedman1(n_samples=3_000, n_features=8, noise=8.0, random_state=42)
+# FAST_TEST_MODE=1, set by the repo's example tests, shrinks the run to seconds.
+FAST_TEST_MODE = os.environ.get("FAST_TEST_MODE") == "1"
+
+X, y = make_friedman1(
+    n_samples=200 if FAST_TEST_MODE else 3_000, n_features=8, noise=8.0, random_state=42
+)
 
 X_train, X_test, y_train, y_test = train_test_split(
     X, y, test_size=0.33, random_state=42
