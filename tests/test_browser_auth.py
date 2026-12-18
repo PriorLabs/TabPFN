@@ -817,3 +817,180 @@ class TestTryBrowserLoginRouting:
         assert result == "browser-jwt"
         mock_browser.assert_called_once()
         assert LICENSE_ACCEPTANCE_HEADER in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# _poll_for_token (POSIX and Windows console polling)
+# ---------------------------------------------------------------------------
+
+
+class _FakeMsvcrt:
+    """Deterministic stub for Windows ``msvcrt`` console functions.
+
+    A key is either a single character or a ``(prefix, scan_code)`` tuple for a
+    special key. ``getwch`` returns the prefix first and keeps the scan code in
+    a pushback buffer that ``kbhit`` ignores, as the CRT does.
+    """
+
+    def __init__(
+        self,
+        keys: list[str | tuple[str, str]],
+        *,
+        on_empty_poll: object | None = None,
+    ) -> None:
+        self._keys = list(keys)
+        self._pushback: str | None = None
+        self._on_empty_poll = on_empty_poll
+
+    def kbhit(self) -> bool:
+        if self._pushback is not None:
+            return False
+        if self._keys:
+            return True
+        if callable(self._on_empty_poll):
+            self._on_empty_poll()
+        return bool(self._keys)
+
+    def next_key_is_special(self) -> bool:
+        return bool(self._keys) and isinstance(self._keys[0], tuple)
+
+    def getwch(self) -> str:
+        if self._pushback is not None:
+            ch = self._pushback
+            self._pushback = None
+            return ch
+        assert self._keys, "getwch() would block on an empty console buffer"
+        key = self._keys.pop(0)
+        if isinstance(key, tuple):
+            key, self._pushback = key
+        return key
+
+
+def _install_fake_msvcrt(
+    monkeypatch: pytest.MonkeyPatch, fake_msvcrt: _FakeMsvcrt
+) -> None:
+    monkeypatch.setattr("tabpfn.browser_auth.sys.platform", "win32")
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(
+        "tabpfn.browser_auth._next_key_is_special", fake_msvcrt.next_key_is_special
+    )
+
+
+class TestFirstReadableKeyIsExtended:
+    @pytest.mark.parametrize(
+        ("pressed", "expected"),
+        [
+            ([("\x00", 0x25)], True),  # Left arrow
+            ([("\x00", 0x70)], True),  # F1
+            ([("\x00", 0x10), ("\x00", 0x25)], True),  # skipped Shift, then Left
+            ([("\x00", 0x10), ("\xe0", 0x00)], False),  # skipped key, then a-grave
+            ([("\x00", 0xAD), ("a", 0x41)], False),  # unmapped key, then typed char
+            ([("\xe0", 0x30)], False),  # typed a-grave
+            ([], False),
+        ],
+    )
+    def test_classification(self, pressed, expected):
+        from tabpfn.browser_auth import (  # noqa: PLC0415
+            _first_readable_key_is_extended,
+        )
+
+        assert _first_readable_key_is_extended(pressed) is expected
+
+
+class TestPollForToken:
+    def _import_poll(self):  # noqa: ANN202
+        from tabpfn.browser_auth import _poll_for_token  # noqa: PLC0415
+
+        return _poll_for_token
+
+    def test_windows_callback_succeeds_without_calling_select(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Regression test: Windows must not call select.select on sys.stdin."""
+        import threading  # noqa: PLC0415
+
+        poll = self._import_poll()
+        auth_event = threading.Event()
+        received: list[str | None] = [None]
+
+        def complete_callback() -> None:
+            received[0] = "callback-jwt"
+            auth_event.set()
+
+        fake_msvcrt = _FakeMsvcrt([], on_empty_poll=complete_callback)
+        _install_fake_msvcrt(monkeypatch, fake_msvcrt)
+
+        with patch(
+            "tabpfn.browser_auth.select.select",
+            side_effect=OSError(10038, "An operation was attempted on non-socket"),
+        ):
+            assert poll(auth_event, received) == "callback-jwt"
+
+    def test_windows_pasted_token_with_backspace_and_empty_enter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Windows console polling supports empty Enter, Backspace, and paste."""
+        import threading  # noqa: PLC0415
+
+        poll = self._import_poll()
+        auth_event = threading.Event()
+        received: list[str | None] = [None]
+        # Empty Enter -> arrow keys (\xe0 + H, \x00 + K) -> 'ab' + Backspace + 'c'
+        # + Enter -> 'ac'
+        fake_msvcrt = _FakeMsvcrt(
+            ["\r", ("\xe0", "H"), ("\x00", "K"), "a", "b", "\x08", "c", "\r"]
+        )
+        _install_fake_msvcrt(monkeypatch, fake_msvcrt)
+
+        assert poll(auth_event, received) == "ac"
+
+    def test_windows_a_grave_is_typed_character_not_prefix(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """U+00E0 shares its value with the extended-key prefix and has no scan code."""
+        import threading  # noqa: PLC0415
+
+        poll = self._import_poll()
+        auth_event = threading.Event()
+        fake_msvcrt = _FakeMsvcrt(["\xe0", "b", "\r"])
+        _install_fake_msvcrt(monkeypatch, fake_msvcrt)
+
+        assert poll(auth_event, [None]) == "\xe0b"
+
+    def test_windows_ctrl_z_eof_returns_none(self, monkeypatch: pytest.MonkeyPatch):
+        import threading  # noqa: PLC0415
+
+        poll = self._import_poll()
+        auth_event = threading.Event()
+        fake_msvcrt = _FakeMsvcrt(["\x1a"])
+        _install_fake_msvcrt(monkeypatch, fake_msvcrt)
+
+        assert poll(auth_event, [None]) is None
+
+    def test_windows_ctrl_c_raises_keyboard_interrupt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import threading  # noqa: PLC0415
+
+        poll = self._import_poll()
+        auth_event = threading.Event()
+        fake_msvcrt = _FakeMsvcrt(["\x03"])
+        _install_fake_msvcrt(monkeypatch, fake_msvcrt)
+
+        with pytest.raises(KeyboardInterrupt):
+            poll(auth_event, [None])
+
+    def test_posix_pasted_token(self, monkeypatch: pytest.MonkeyPatch):
+        import threading  # noqa: PLC0415
+
+        poll = self._import_poll()
+        auth_event = threading.Event()
+        fake_stdin = io.StringIO("\n  posix-jwt  \n")
+        monkeypatch.setattr("tabpfn.browser_auth.sys.platform", "linux")
+        monkeypatch.setattr("tabpfn.browser_auth.sys.stdin", fake_stdin)
+
+        with patch(
+            "tabpfn.browser_auth.select.select",
+            return_value=([fake_stdin], [], []),
+        ):
+            assert poll(auth_event, [None]) == "posix-jwt"
