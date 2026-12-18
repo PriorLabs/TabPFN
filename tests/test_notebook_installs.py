@@ -8,9 +8,11 @@ the notebook installs it) resolve to the version currently published as
 latest on PyPI. Catches the case where a stale upper pin or transitive
 constraint silently downgrades a package below its latest release.
 
-Skipped by default. Set `RUN_NOTEBOOK_INSTALL_CHECK=1` to enable.
-Intended to run from `.github/workflows/nightly-notebook-check.yml`, not
-from the regular PR test matrix.
+Skipped by default. Requires both `RUN_NOTEBOOK_INSTALL_CHECK=1` and
+`GITHUB_ACTIONS=true` so that it only runs on the CI. This is because it bypasses
+uv's `exclude-newer`, so we only want to run it in the isolated CI job.
+To run it manually, trigger `.github/workflows/nightly-notebook-check.yml` via
+`workflow_dispatch` instead of running locally.
 """
 
 from __future__ import annotations
@@ -28,9 +30,13 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-if not os.environ.get("RUN_NOTEBOOK_INSTALL_CHECK"):
+if (
+    os.environ.get("RUN_NOTEBOOK_INSTALL_CHECK") != "1"
+    or os.environ.get("GITHUB_ACTIONS") != "true"
+):
     pytest.skip(
-        "set RUN_NOTEBOOK_INSTALL_CHECK=1 to enable (intended for nightly CI)",
+        "runs only in GitHub Actions, trigger nightly-notebook-check.yml via "
+        "workflow_dispatch instead of running locally",
         allow_module_level=True,
     )
 
