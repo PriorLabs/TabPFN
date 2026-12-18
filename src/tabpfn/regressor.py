@@ -1790,8 +1790,17 @@ class TabPFNRegressor(RegressorMixin, BaseEstimator):
 
         y_raw = np.asarray(y, dtype=np.float64)
         # Shared aggregation frame; each member standardizes raw targets separately.
-        self.y_train_mean_ = float(np.mean(y))
-        self.y_train_std_ = float(np.std(y)) + StandardizeTarget.EPSILON
+        with np.errstate(over="ignore", invalid="ignore"):
+            self.y_train_mean_ = float(np.mean(y))
+            self.y_train_std_ = float(np.std(y)) + StandardizeTarget.EPSILON
+        # An infinite std makes the bar distribution's borders infinite, and the
+        # fit then fails on an internal assertion.
+        if not (np.isfinite(self.y_train_mean_) and np.isfinite(self.y_train_std_)):
+            raise TabPFNValidationError(
+                f"The regression target is too large for its dtype ({y.dtype}): its "
+                "standard deviation overflows. Rescale the target, or pass it as "
+                "float64."
+            )
         self._rebuild_raw_space_bardist()
 
         self._build_ensemble_preprocessor_and_executor(
