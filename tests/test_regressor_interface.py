@@ -485,7 +485,9 @@ def test_multiple_models_predict_different_results(
     assert not np.all(single_model_pred == single_model_pred[0:1]), (
         "Predictions are identical for all samples, indicating trivial output"
     )
-    assert np.all(single_model_pred == two_identical_models_pred)
+    # Not exact: on the macOS 26 CI runner's virtual GPU, MPS results can differ
+    # in the last float32 bit depending on what ran earlier in the process.
+    np.testing.assert_allclose(two_identical_models_pred, single_model_pred, rtol=1e-6)
     assert not np.all(single_model_pred == two_different_models_pred)
 
 
