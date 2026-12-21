@@ -62,8 +62,12 @@ def release_mps_memory() -> Generator[None]:
     tests until the ~3.3 GiB MPS limit is hit and unrelated tests OOM.
     gc.collect() first so tensors kept alive by reference cycles (e.g.
     unittest.mock call records) are actually freed before emptying the cache.
+    Then freeze what survived, so the next collection does not rescan it: the
+    torch.compile tests leave ~800k objects (dynamo, inductor, sympy) that
+    otherwise cost every later test ~0.4 s on the macOS CI runners.
     """
     yield
     if torch.backends.mps.is_available():
         gc.collect()
+        gc.freeze()
         torch.mps.empty_cache()
