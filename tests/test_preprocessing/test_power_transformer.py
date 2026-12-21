@@ -18,6 +18,8 @@ from tabpfn.preprocessing.steps.safe_power_transformer import (
     _yeojohnson_transform,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 FAR_FROM_ZERO_COLUMNS = {
     "years": lambda rng, n: rng.integers(1990, 2021, n).astype(np.float64),
     "offset_1e3_spread_1": lambda rng, n: 1000 + rng.standard_normal(n),

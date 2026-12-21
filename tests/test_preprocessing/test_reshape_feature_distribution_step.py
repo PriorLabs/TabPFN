@@ -26,6 +26,8 @@ from tests.test_preprocessing.test_power_transformer import (
     make_far_from_zero_columns,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _get_schema(num_columns: int) -> FeatureSchema:
     """Create a schema with all numerical features."""

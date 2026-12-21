@@ -16,6 +16,8 @@ from tabpfn import TabPFNClassifier
 from tabpfn.errors import TabPFNValidationError
 from tabpfn.preprocessing.configs import PreprocessorConfig
 
+pytestmark = pytest.mark.cpu_only
+
 N_ROWS = 600
 N_TEST = 200
 
