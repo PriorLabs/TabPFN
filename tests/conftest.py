@@ -31,20 +31,6 @@ def default_to_fast_model() -> None:
         settings.tabpfn.model_version = ModelVersion.V3_5_FAST
 
 
-@pytest.fixture(autouse=True, scope="session")
-def freeze_import_time_objects() -> None:
-    """Move everything alive after collection out of the garbage collector's reach.
-
-    ``release_mps_memory`` runs a full ``gc.collect()`` after every test. By the
-    time the first test runs, tabpfn, torch and sklearn have put a few hundred
-    thousand long-lived objects on the collector's lists, and scanning them on
-    every test adds up to minutes on the macOS CI runners. Freezing them once
-    makes each later collection scan only the objects that tests created.
-    """
-    gc.collect()
-    gc.freeze()
-
-
 @pytest.fixture(autouse=True, scope="function")  # noqa: PT003
 def set_global_seed() -> None:
     seed = 42
@@ -62,8 +48,11 @@ def release_mps_memory() -> Generator[None]:
     tests until the ~3.3 GiB MPS limit is hit and unrelated tests OOM.
     gc.collect() first so tensors kept alive by reference cycles (e.g.
     unittest.mock call records) are actually freed before emptying the cache.
+    Then freeze what survived, so each collection only scans the objects the
+    last test created.
     """
     yield
     if torch.backends.mps.is_available():
         gc.collect()
+        gc.freeze()
         torch.mps.empty_cache()
