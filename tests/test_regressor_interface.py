@@ -3647,3 +3647,29 @@ def test__fit__2d_target__passes_the_row_weights_to_every_target(
     for call in resolve.call_args_list:
         np.testing.assert_array_equal(call.args[1], weights)
         np.testing.assert_array_equal(call.args[2], reliability)
+
+
+@pytest.mark.parametrize(
+    "y_extreme",
+    [
+        # Finite, but np.std overflows in float32.
+        np.array([1e20, -1e20], dtype=np.float32),
+        # Finite, but np.std overflows in float64.
+        np.array([1e200, -1e200]),
+    ],
+)
+def test__fit__rejects_a_target_whose_std_overflows(y_extreme: np.ndarray) -> None:
+    X, y = _mk_reg_dataset(0, n=20)
+    y = y.astype(y_extreme.dtype)
+    y[: len(y_extreme)] = y_extreme
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+    with pytest.raises(TabPFNValidationError, match="standard deviation overflows"):
+        reg.fit(X, y)
+
+
+def test__fit__takes_a_large_float32_target_as_float64() -> None:
+    X, y = _mk_reg_dataset(0, n=20)
+    y[:2] = [1e20, -1e20]
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+    reg.fit(X, y.astype(np.float64))
+    assert np.isfinite(reg.predict(X[:3])).all()
