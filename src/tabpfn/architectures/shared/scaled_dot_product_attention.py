@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -152,6 +153,33 @@ def _flash_backward_num_iterations(
     return (q_BHSD.shape[0] + max_sub_batch - 1) // max_sub_batch
 
 
+def _has_active_flash_attention_override() -> bool:
+    """Check for an opted-in FA provider on PyTorch versions with the registry."""
+    current_impl = getattr(torch.nn.attention, "current_flash_attention_impl", None)
+    return current_impl is not None and current_impl() is not None
+
+
+@functools.cache
+def _packed_query_selects_cudnn(
+    device: torch.device,
+    dtype: torch.dtype,
+    head_dim: int,
+    value_dim: int,
+    backends: tuple[SDPBackend, ...],
+    deterministic_mode: tuple[bool, bool],  # noqa: ARG001  (cache key only)
+) -> bool:
+    """Check whether SDPA would run cuDNN attention for a packed MQA query.
+
+    ``deterministic_mode`` only keys the cache, since it changes the SDPA choice.
+    """
+    q = torch.empty(1, 1, 16, head_dim, device=device, dtype=dtype)  # packed query
+    k = torch.empty(1, 1, 128, head_dim, device=device, dtype=dtype)  # one K/V head
+    v = torch.empty(1, 1, 128, value_dim, device=device, dtype=dtype)
+    with sdpa_kernel(backends=list(backends)):
+        choice = torch._fused_sdp_choice(q, k, v)
+    return choice == SDPBackend.CUDNN_ATTENTION.value
+
+
 def _torch_sdpa(
     q_BSHD: torch.Tensor,
     k_BSJD: torch.Tensor | None,
@@ -172,6 +200,36 @@ def _torch_sdpa(
     assert v_BSJD is not None
     assert k_BSJD.dim() == 4, f"{msg} k:{tuple(k_BSJD.shape)}"
     assert v_BSJD.dim() == 4, f"{msg} v:{tuple(v_BSJD.shape)}"
+
+    backends = _backends_override if _backends_override is not None else _SDPA_BACKENDS
+
+    original_query_shape = q_BSHD.shape
+    pack_query_heads = (
+        q_BSHD.device.type == "cuda"
+        and torch.version.hip is None
+        and q_BSHD.dtype in (torch.float16, torch.bfloat16)
+        and k_BSJD.shape[2] == v_BSJD.shape[2] == 1
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not _has_active_flash_attention_override()
+        # cuDNN gains little from packing and loses its decode kernel for single rows
+        and not _packed_query_selects_cudnn(
+            q_BSHD.device,
+            q_BSHD.dtype,
+            q_BSHD.shape[-1],
+            v_BSJD.shape[-1],
+            tuple(backends),
+            (
+                torch.are_deterministic_algorithms_enabled(),
+                torch.is_deterministic_algorithms_warn_only_enabled(),
+            ),
+        )
+    )
+    if pack_query_heads:
+        # Short queries can leave some SDPA tiles empty. Since all heads share one
+        # K/V head, folding the heads into the rows gives one longer query instead.
+        batch, rows, heads, head_dim = original_query_shape
+        q_BSHD = q_BSHD.reshape(batch, rows * heads, 1, head_dim)
 
     q_BHSD = q_BSHD.permute(0, 2, 1, 3)
     k_BJSD = k_BSJD.permute(0, 2, 1, 3)
@@ -196,8 +254,6 @@ def _torch_sdpa(
         keys = k_BJSD.repeat_interleave(repeat, dim=-3)
         values = v_BJSD.repeat_interleave(repeat, dim=-3)
         enable_gqa = {}
-
-    backends = _backends_override if _backends_override is not None else _SDPA_BACKENDS
 
     num_parallel_calls = q_BHSD.shape[:2].numel()
     if torch.compiler.is_compiling():
@@ -238,4 +294,7 @@ def _torch_sdpa(
                 )
             )
     output_BHSD = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
-    return output_BHSD.permute(0, 2, 1, 3)
+    output_BSHD = output_BHSD.permute(0, 2, 1, 3)
+    if pack_query_heads:
+        return output_BSHD.reshape(*original_query_shape[:3], output_BSHD.shape[-1])
+    return output_BSHD
