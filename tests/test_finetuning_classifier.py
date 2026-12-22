@@ -616,6 +616,7 @@ def test__finetuned_tabpfn_classifier__fit_and_predict(
     assert all(pred in np.unique(y_train) for pred in predictions)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("validation_split_ratio", [None, 0])
 def test__finetuned_tabpfn_classifier__fit_without_validation(
     validation_split_ratio: float | None,
@@ -708,6 +709,7 @@ def test__finetuned_tabpfn_classifier__fit_without_validation(
     assert np.allclose(probabilities.sum(axis=1), 1.0, atol=1e-5)
 
 
+@pytest.mark.cpu_only
 def test__finetuned_tabpfn_classifier__no_improvement_restores_base_model(
     synthetic_data: tuple[np.ndarray, np.ndarray],
 ) -> None:
@@ -808,6 +810,7 @@ def test__finetuned_tabpfn_classifier__validation_frequency_must_be_positive(
         clf.fit(np.asarray(X), np.asarray(y), output_dir=tmp_path)
 
 
+@pytest.mark.cpu_only
 def test__finetuned_tabpfn_classifier__validation_frequency_schedules_evaluation(
     synthetic_data: tuple[np.ndarray, np.ndarray],
     tmp_path: Path,
@@ -1800,6 +1803,7 @@ def test__tabpfn_classifier__preprocessing_consistency_fit_vs_fit_from_prep() ->
     assert torch.allclose(tensor_p1_full, tensor_p2_full, atol=atol, rtol=rtol)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("use_fixed_preprocessing_seed", [True, False])
 def test__finetuned_tabpfn_classifier__use_fixed_preprocessing_seed(
     use_fixed_preprocessing_seed: bool,
@@ -1996,6 +2000,7 @@ def test__finetuned_tabpfn_classifier__validation_set_of_another_width__raises(
         finetuned_clf.fit(X, y, X_val=X[:, :-1], y_val=y)
 
 
+@pytest.mark.cpu_only
 def test__finetuned_classifier__text_column__final_estimator_keeps_it_unexpanded() -> (
     None
 ):

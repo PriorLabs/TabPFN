@@ -18,6 +18,8 @@ from tabpfn.inference_tuning import ClassifierTuningConfig, RegressorTuningConfi
 from tabpfn.preprocessing.datamodel import FeatureModality
 from tabpfn.preprocessing.datetimes import DateTransformer
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _frame(dates: pd.Series | pd.DatetimeIndex | pd.PeriodIndex | list) -> pd.DataFrame:
     return pd.DataFrame({"num": [1.0, 2.0, 3.0], "date": dates})

@@ -32,6 +32,8 @@ from tabpfn import TabPFNClassifier, TabPFNRegressor
 from tabpfn.preprocessing import pipeline_interface
 from tabpfn.preprocessing.clean import overwrite_fit_input
 
+pytestmark = pytest.mark.cpu_only
+
 N_ROWS = 12
 N_TEST = 6
 N_FEATURES = 5

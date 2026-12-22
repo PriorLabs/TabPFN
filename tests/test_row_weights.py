@@ -43,6 +43,8 @@ from .test_inference import (
     _TestModelWithKVCache,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 
 class _RowWeightModel(_TestModelWithKVCache):
     """Records the per-row weights of every forward pass."""

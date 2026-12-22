@@ -277,6 +277,7 @@ def test_saving_and_loading_model_with_weights(tmp_path: Path) -> None:
     assert loaded_regressor.configs_[0] == config_before_saving
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("estimator_class"),
     [TabPFNRegressor, TabPFNClassifier],
@@ -328,6 +329,7 @@ def test_saving_and_loading_multiple_models_with_weights(
     assert (tmp_path / "1.ckpt").exists()
 
 
+@pytest.mark.cpu_only
 def test_saving_and_loading_with_tuning_config(
     tmp_path: Path,
 ) -> None:
@@ -356,6 +358,7 @@ def test_saving_and_loading_with_tuning_config(
     assert loaded_estimator.eval_metric_ is ClassifierEvalMetrics.F1
 
 
+@pytest.mark.cpu_only
 def test_saving_and_loading_regressor_with_tuning_config(
     tmp_path: Path,
 ) -> None:
@@ -529,6 +532,7 @@ def test__load_from_fit_state__without_device__resolves_like_auto(
     assert len(loaded.predict(X)) == len(X)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "device",
     ["cpu", torch.device("cpu"), ["cpu"], [torch.device("cpu")]],
@@ -577,6 +581,7 @@ def test__save_fitted_tabpfn_model__torch_device_init_param__serializes(
     assert len(reloaded.predict(X)) == len(X)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("as_list", [False, True], ids=["path", "list_of_path"])
 def test__save_fitted_tabpfn_model__path_model_path__round_trips(
     as_list: bool,
@@ -599,6 +604,7 @@ def test__save_fitted_tabpfn_model__path_model_path__round_trips(
     _assert_roundtrip_predictions(model, loaded, X, cross_device=False)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("estimator_class", [TabPFNClassifier, TabPFNRegressor])
 def test__save_fit_state__serializes_inference_config_dataclass(
     estimator_class: type[TabPFNClassifier] | type[TabPFNRegressor],

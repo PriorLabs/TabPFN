@@ -14,6 +14,8 @@ from tabpfn.preprocessing.steps import (
 )
 from tabpfn.preprocessing.steps.kdi_transformer import KDITransformerWithNaN
 
+pytestmark = pytest.mark.cpu_only
+
 # Input-validation gaps inherited from the upstream `kditransform` package.
 _KNOWN_DEVIATIONS = {
     ("KDITransformerWithNaN", "check_n_features_in_after_fitting"),

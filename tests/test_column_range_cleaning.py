@@ -34,6 +34,8 @@ from tabpfn.preprocessing.datamodel import FeatureModality
 from tabpfn.preprocessing.pipeline_interface import SharedColumnsTable
 from tabpfn.validation import ensure_compatible_predict_input_sklearn
 
+pytestmark = pytest.mark.cpu_only
+
 N_ROWS = 240
 N_TEST = 60
 

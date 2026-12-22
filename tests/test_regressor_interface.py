@@ -644,6 +644,7 @@ class ModelWrapper(nn.Module):
 
 
 # WARNING: unstable for scipy<1.11.0
+@pytest.mark.cpu_only
 @pytest.mark.filterwarnings("ignore::torch.jit.TracerWarning")
 def test_onnx_exportable_cpu(X_y: tuple[np.ndarray, np.ndarray]) -> None:
     if os.name == "nt":
@@ -1438,6 +1439,7 @@ def test__predict_batched__matches_per_dataset(device: str) -> None:
             np.testing.assert_allclose(bq, rq, atol=atol)
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__full_output_uses_per_dataset_criterion() -> None:
     """output_type="full" returns each dataset's own raw-space bar distribution.
 
@@ -1480,6 +1482,7 @@ def test__predict_batched__full_output_uses_per_dataset_criterion() -> None:
         )
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__uses_fitted_target_transforms() -> None:
     """The border mapping must read the members' configs, not ensemble_configs_.
 
@@ -1514,6 +1517,7 @@ def test__predict_batched__uses_fitted_target_transforms() -> None:
         np.testing.assert_allclose(batched[i], ref.predict(X_tests[i]), atol=1e-4)
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__datasets_with_different_target_scales() -> None:
     """Each dataset's borders must be mapped back in its own target frame.
 
@@ -1704,6 +1708,7 @@ def test__fit__none_preset_is_resolved_to_no_transform() -> None:
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("transform", ["1_plus_log", "log", "safepower"])
 def test__predict__target_transform__predictions_are_finite_and_accurate(
     transform: str,
@@ -1768,6 +1773,7 @@ def test__fit__zero_inflated_transform__sees_the_raw_target(transform: str) -> N
     assert (member_y == zero_code).mean() == (y == 0).mean()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "transform", ["log_quantile_gap", "log_fixed_atom", "log1p_target"]
 )
@@ -1797,6 +1803,7 @@ def test__predict__zero_inflated_transform__members_decode_low_borders_to_zero(
         assert borders[0] < zero
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "transform", ["log_quantile_gap", "log_fixed_atom", "log1p_target"]
 )
@@ -1926,6 +1933,7 @@ def test__logits_to_output__truncated__quantile_one_is_the_last_kept_border(
     np.testing.assert_array_equal(top, [expected])
 
 
+@pytest.mark.cpu_only
 def test__predict__nonnegative_and_capped__reads_every_output_truncated() -> None:
     X, y = _zero_inflated_regression_data()
     config = {"REGRESSION_Y_PREPROCESS_TRANSFORMS": (None,)}
@@ -2084,6 +2092,7 @@ def test__predict_batched__matches_per_dataset_dataframe(device: str) -> None:
         np.testing.assert_allclose(batched[i], ref.predict(X_tests[i]), atol=atol)
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__handles_constant_target_dataset() -> None:
     """A constant-target dataset is answered analytically and stitched back.
 
@@ -2230,6 +2239,7 @@ def test__predict_batched__shares_its_logit_reduction_with_predict() -> None:
     assert calls == [2, 2]
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__float64_inputs_match_per_dataset() -> None:
     """float64 *arrays* stay supported; only float64 precision is rejected.
 
@@ -2296,6 +2306,7 @@ def test__predict_batched__rejects_bad_arguments() -> None:
         reg.predict_batched([X], [y], [X[:3]], output_type="quantiles", quantiles=[1.5])
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__folds_estimators_one_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2352,6 +2363,7 @@ def test__predict_batched__folds_estimators_one_at_a_time(
     assert n_folded == 3 * len(X_list)
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__does_not_mutate_estimator() -> None:
     """predict_batched runs on an internal clone, leaving self untouched."""
     data = [_mk_reg_dataset(s) for s in range(3)]
@@ -2519,6 +2531,7 @@ def _make_non_negative_tuning_sized_regression_data() -> tuple[np.ndarray, np.nd
     return X, np.abs(y)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "inference_config",
     [None, {"REGRESSION_Y_PREPROCESS_TRANSFORMS": ("log_quantile_gap",)}],
@@ -3371,6 +3384,7 @@ def multi_target_data() -> tuple[np.ndarray, np.ndarray]:
     return X, Y
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "fit_mode", ["fit_preprocessors", "low_memory", "fit_with_cache"]
 )

@@ -16,6 +16,8 @@ from sklearn.preprocessing import StandardScaler
 from tabpfn import TabPFNClassifier, TabPFNRegressor
 from tabpfn.errors import TabPFNValidationError
 
+pytestmark = pytest.mark.cpu_only
+
 _NOT_GIVEN = object()
 
 

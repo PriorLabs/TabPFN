@@ -35,6 +35,8 @@ from tabpfn.regression_metrics import (
     ranked_probability_score_loss_from_bar_logits,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 
 @pytest.mark.parametrize(
     ("y_true", "y_pred_probs", "expected_interval"),

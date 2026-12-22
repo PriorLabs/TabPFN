@@ -255,6 +255,7 @@ def test__decoder_readout__class_vote_is_predict_proba(version: Version) -> None
     np.testing.assert_allclose(votes, clf.predict_proba(X_test), atol=1e-3)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("version", ["v3", "v3.5"])
 @pytest.mark.parametrize(
     ("task", "layer"),

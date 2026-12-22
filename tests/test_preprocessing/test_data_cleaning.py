@@ -551,6 +551,7 @@ def test__classifier_fit_predict__all_missing_declared_categorical_then_strings(
     assert np.isfinite(proba).all()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("estimator_cls", [TabPFNClassifier, TabPFNRegressor])
 @pytest.mark.parametrize(
     ("fit_value", "predict_value"),
@@ -1416,6 +1417,7 @@ def test__fix_dtypes__bytes_array__is_refused() -> None:
         fix_dtypes(np.array([[b"a"], [b"b"]]), cat_indices=None)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("estimator_cls", [TabPFNClassifier, TabPFNRegressor])
 def test__fit_predict__unicode_array__is_accepted_like_an_object_array(
     estimator_cls: type[TabPFNClassifier] | type[TabPFNRegressor],
@@ -1442,6 +1444,7 @@ def test__fit_predict__unicode_array__is_accepted_like_an_object_array(
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.skipif(
     not NUMPY_ISDTYPE_ACCEPTS_STRINGDTYPE,
     reason="scikit-learn's input validation refuses StringDType before numpy 2.5",
@@ -1701,6 +1704,7 @@ def test__overwrite_fit_input__preprocessing_on_threads__keeps_the_array(
     assert all(np.shares_memory(member.X_train, X) for member in members)
 
 
+@pytest.mark.cpu_only
 def test__overwrite_fit_input__preprocessing_in_processes__fits() -> None:
     """Preprocessing tasks sent to worker processes must pickle."""
     rng = np.random.default_rng(0)
@@ -1767,6 +1771,7 @@ def _encoding_only_members(
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("estimator_cls", [TabPFNClassifier, TabPFNRegressor])
 @pytest.mark.parametrize("fit_mode", ["fit_preprocessors", "fit_with_cache"])
 def test__overwrite_fit_input__categoricals__members_share_the_array(
@@ -1794,6 +1799,7 @@ def test__overwrite_fit_input__categoricals__members_share_the_array(
         np.testing.assert_array_equal(model.predict(X_test), expected.predict(X_test))
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("estimator_cls", [TabPFNClassifier, TabPFNRegressor])
 @pytest.mark.parametrize("fit_mode", ["fit_preprocessors", "fit_with_cache"])
 @pytest.mark.parametrize("max_features", [500, 5])

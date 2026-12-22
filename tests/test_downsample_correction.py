@@ -39,6 +39,8 @@ from tabpfn.preprocessing.ensemble import TabPFNEnsemblePreprocessor
 from tabpfn.preprocessing.torch import FeatureSchema
 from tabpfn.utils import balance_probas_by_class_counts
 
+pytestmark = pytest.mark.cpu_only
+
 # --------------------------------------------------------------------------- #
 # Weight math
 # --------------------------------------------------------------------------- #

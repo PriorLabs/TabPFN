@@ -33,6 +33,8 @@ from tabpfn.preprocessing.modality_detection import (
 )
 from tabpfn.preprocessing.type_detection import infer_categorical_features
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test__detect_feature_modalities_basic():
     df = pd.DataFrame(
