@@ -60,6 +60,9 @@ jobs:
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       TABPFN_TOKEN: ${{ secrets.TABPFN_TOKEN }}
+      # Parallel workers on the CPU-only legs. macOS stays serial: parallel workers
+      # sharing MPS were unreliable.
+      PYTEST_ADDOPTS: ${{ !startsWith(matrix.os, 'macos') && '-n 2 --dist worksteal' || '' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.3.1
@@ -239,6 +242,7 @@ jobs:
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       TABPFN_TOKEN: ${{ secrets.TABPFN_TOKEN }}
+      PYTEST_ADDOPTS: -n 2 --dist worksteal
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.3.1
