@@ -29,6 +29,8 @@ from tabpfn.inference_config import (
 from tabpfn.preprocessing import PreprocessorConfig
 from tabpfn.preprocessing.ensemble import DEFAULT_N_ESTIMATORS
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test__save_and_load__loaded_value_equal_to_saved() -> None:
     config = InferenceConfig.get_default(

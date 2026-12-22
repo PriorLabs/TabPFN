@@ -660,6 +660,7 @@ def test__forward_with_loss__target_sign_flip__own_buckets_and_negated_target() 
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("explicit_validation", [False, True])
 def test__finetuned_tabpfn_regressor__2d_target__one_task_per_target(
     synthetic_regression_data: tuple[np.ndarray, np.ndarray],
@@ -719,6 +720,7 @@ def test__finetuned_tabpfn_regressor__2d_target__one_task_per_target(
     assert finetuned_reg.predict(X_test).shape == (X_test.shape[0], 3)
 
 
+@pytest.mark.cpu_only
 def test__finetuned_tabpfn_regressor__2d_target__constant_column_is_not_trained_on(
     synthetic_regression_data: tuple[np.ndarray, np.ndarray],
 ) -> None:

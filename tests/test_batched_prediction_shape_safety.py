@@ -5,10 +5,13 @@ from __future__ import annotations
 from unittest import mock
 
 import numpy as np
+import pytest
 import torch
 
 from tabpfn import TabPFNClassifier, TabPFNRegressor
 from tabpfn.finetuning.data_util import _group_batches_by_shape
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _features() -> list[np.ndarray]:

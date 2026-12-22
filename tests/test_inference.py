@@ -1496,6 +1496,7 @@ def test__prepare_model_inputs__row_blocks__match_one_concatenation(
     torch.testing.assert_close(y, torch.as_tensor(y_train, dtype=torch.float32))
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "estimator_cls", [TabPFNClassifier, TabPFNRegressor], ids=lambda c: c.__name__
 )

@@ -858,6 +858,7 @@ class ModelWrapper(nn.Module):
         )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.filterwarnings("ignore::torch.jit.TracerWarning")
 def test_onnx_exportable_cpu(X_y: tuple[np.ndarray, np.ndarray]) -> None:
     if os.name == "nt":
@@ -1151,6 +1152,7 @@ def test__TabPFNClassifier__few_features__works(n_features: int) -> None:
     assert accuracy > 0.3, f"Accuracy too low with {n_features} features: {accuracy}"
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     (
         "eval_metric",
@@ -1798,6 +1800,7 @@ def test__predict_proba_batched__rejects_float64_precision() -> None:
         clf.predict_proba_batched([X, X], [y, y], [X[:3], X[:3]])
 
 
+@pytest.mark.cpu_only
 def test__predict_proba_batched__does_not_mutate_estimator() -> None:
     """predict_proba_batched runs on an internal clone, leaving self untouched."""
 

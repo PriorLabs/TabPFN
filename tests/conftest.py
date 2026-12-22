@@ -17,6 +17,17 @@ from tabpfn.constants import ModelVersion
 from tabpfn.settings import settings
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Skip `cpu_only` tests in runs that exclude the CPU, such as the GPU job."""
+    excluded = {d.strip() for d in os.getenv("TABPFN_EXCLUDE_DEVICES", "").split(",")}
+    if "cpu" not in excluded:
+        return
+    skip = pytest.mark.skip(reason="CPU-only test in a run that excludes the CPU")
+    for item in items:
+        if item.get_closest_marker("cpu_only"):
+            item.add_marker(skip)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def default_to_fast_model() -> None:
     """Run tests that do not pin a version on the fast TabPFN-3.5 checkpoint.

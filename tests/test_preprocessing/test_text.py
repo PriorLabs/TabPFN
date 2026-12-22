@@ -20,6 +20,8 @@ from tabpfn.inference_tuning import ClassifierTuningConfig, RegressorTuningConfi
 from tabpfn.preprocessing.datamodel import INPUT_FEATURE_PREFIX, FeatureModality
 from tabpfn.preprocessing.text import TextTransformer
 
+pytestmark = pytest.mark.cpu_only
+
 #: The default width a text column is expanded to.
 N_COMPONENTS = InferenceConfig.TEXT_N_COMPONENTS
 

@@ -25,6 +25,8 @@ from tabpfn.finetuning.data_util import (
     meta_dataset_collator,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 ModelType = Literal["classifier", "regressor"]
 History = Literal["fit", "fit_from_preprocessed"]
 

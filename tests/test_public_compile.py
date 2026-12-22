@@ -21,6 +21,8 @@ from tabpfn.inference_config import InferenceConfig
 from tests import test_model_specs
 from tests.test_architectures import test_aggregation_compile
 
+pytestmark = pytest.mark.cpu_only
+
 multitask_specs = test_model_specs.multitask_specs
 legacy_specs = test_model_specs.legacy_specs
 compiled_regions = test_aggregation_compile.compiled_regions

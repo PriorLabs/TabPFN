@@ -39,6 +39,7 @@ from tabpfn.architectures.interface import (
 _MIN_TORCH = "2.12"
 
 pytestmark = [
+    pytest.mark.cpu_only,
     pytest.mark.skipif(
         not torch._dynamo.is_dynamo_supported(),
         reason="torch.compile (Dynamo) is not supported on this platform/Python",

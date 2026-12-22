@@ -50,6 +50,8 @@ from tabpfn.settings import settings
 
 from .test_inference import _TestModelWithKVCache
 
+pytestmark = pytest.mark.cpu_only
+
 N_TRAIN, N_TEST, N_FEATURES, N_CLASSES, N_MEMBERS = 40, 7, 4, 3, 5
 # The features plus the fingerprint feature the test preprocessor appends.
 N_PREPARED_COLUMNS = N_FEATURES + 1

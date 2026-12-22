@@ -306,6 +306,7 @@ def test__read__of_no_columns__is_empty() -> None:
     assert tuple(cells.shape) == (10, 0)
 
 
+@pytest.mark.cpu_only
 def test__read__from_many_threads__equals_the_host_staged_model_input() -> None:
     """A model can read one member from several threads, each its own columns."""
     device = torch.device("cpu")
