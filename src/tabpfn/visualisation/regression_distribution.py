@@ -95,8 +95,11 @@ def plot_regression_distribution(
     criterion = prediction["criterion"]
 
     widths = criterion.bucket_widths.cpu()
-    centers = (criterion.borders[:-1].cpu() + widths / 2).numpy()
-    density = (logits.softmax(-1).squeeze(0).cpu() / widths).numpy()
+    probs = logits.softmax(-1).squeeze(0).cpu()
+    positive = widths > 0
+    widths = widths[positive]
+    centers = (criterion.borders[:-1].cpu()[positive] + widths / 2).numpy()
+    density = (probs[positive] / widths).numpy()
     if smooth:
         density = uniform_filter1d(density, max(1, round(smooth * len(density))))
 
@@ -123,15 +126,16 @@ def plot_regression_distribution(
             ax.axvline(value, color=c, ls=ls, lw=1.6, label=f"{name} = {value:.3g}")
         )
 
-    if zoom_quantile is not None:
+    if zoom_quantile is not None and zoom_quantile < 1:
         tail = (1 - zoom_quantile) / 2
-        ax.set_xlim(
-            criterion.icdf(logits, tail).item(),
-            criterion.icdf(logits, 1 - tail).item(),
-        )
+        x_lo = criterion.icdf(logits, tail).item()
+        x_hi = criterion.icdf(logits, 1 - tail).item()
+        if np.isfinite(x_lo) and np.isfinite(x_hi) and x_lo < x_hi:
+            ax.set_xlim(x_lo, x_hi)
 
     visible = density[(centers >= ax.get_xlim()[0]) & (centers <= ax.get_xlim()[1])]
-    ax.set_ylim(0, visible.max() * 1.1 if visible.size else None)
+    ymax = float(visible.max()) if visible.size else 0.0
+    ax.set_ylim(0, ymax * 1.1 if np.isfinite(ymax) and ymax > 0 else None)
     ax.margins(x=0)
     ax.set_xlabel("Predicted target")
     ax.set_ylabel("Probability density")
