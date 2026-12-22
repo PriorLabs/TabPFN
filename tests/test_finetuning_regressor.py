@@ -50,6 +50,8 @@ from .utils import (
     mark_mps_configs_as_slow,
 )
 
+pytestmark = pytest.mark.usefixtures("collect_garbage")
+
 rng = np.random.default_rng(42)
 
 

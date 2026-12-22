@@ -67,3 +67,15 @@ def release_mps_memory() -> Generator[None]:
     if torch.backends.mps.is_available():
         gc.collect()
         torch.mps.empty_cache()
+
+
+@pytest.fixture
+def collect_garbage() -> Generator[None]:
+    """Free each test's reference cycles before the next test starts.
+
+    Without this, a fine-tuned model and its optimizer state (1-2 GB) stay in
+    cycles until the collector happens to run, and the backlog grows to ~10 GB,
+    enough for two pytest-xdist workers to exhaust a 16 GB CI runner.
+    """
+    yield
+    gc.collect()
