@@ -21,9 +21,12 @@ from tabpfn.architectures.interface import PerformanceOptions
 from tabpfn.architectures.shared.compile_utils import compile_when_enabled
 from tests.test_architectures.test_tabpfn_v3_5 import _get_model, _inputs
 
-pytestmark = pytest.mark.skipif(
-    not torch._dynamo.is_dynamo_supported(), reason="Dynamo is not supported"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not torch._dynamo.is_dynamo_supported(), reason="Dynamo is not supported"
+    ),
+    pytest.mark.cpu_only,
+]
 
 _REGIONS = [
     (v35.CrossAttentionBlock, "forward"),

@@ -4,19 +4,27 @@
 
 from __future__ import annotations
 
+import typing
 from typing_extensions import override
 
 import pytest
 import torch
 
 from tabpfn.preprocessing.datamodel import Feature, FeatureModality, FeatureSchema
-from tabpfn.preprocessing.torch import TorchSoftClipOutliersStep
+from tabpfn.preprocessing.torch import TorchSoftClipOutliersStep, pipeline_interface
 from tabpfn.preprocessing.torch.pipeline_interface import (
     TorchPreprocessingPipeline,
     TorchPreprocessingStep,
+    TorchPreprocessingStepResult,
 )
 from tabpfn.preprocessing.torch.steps import (
+    TorchAddFingerprintFeaturesStep,
     TorchAddSVDFeaturesStep,
+    TorchRandomSignFlipStep,
+    TorchSelectiveQuantileTransformerStep,
+    TorchSelectiveRobustScalerStep,
+    TorchSelectiveSafePowerStep,
+    TorchSelectiveSquashingScalerStep,
     TorchShuffleFeaturesStep,
     TorchStandardScalerStep,
 )
@@ -479,3 +487,580 @@ def test__call__svd_does_not_crash_on_infinities_and_restores_them() -> None:
     names = [f.name for f in result.feature_schema.features]
     assert torch.isposinf(result.x[3, 0, names.index("c1")])
     assert torch.isneginf(result.x[7, 0, names.index("c2")])
+
+
+@pytest.mark.parametrize("block_bytes", [None, 12 * 2 * 4])
+def test__call__consume_input__same_output_written_into_the_input(
+    block_bytes: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if block_bytes is not None:
+        for module in ("pipeline_interface", "steps"):
+            monkeypatch.setattr(
+                f"tabpfn.preprocessing.torch.{module}.IN_PLACE_BLOCK_BYTES", block_bytes
+            )
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(12, 2, 7, generator=generator)
+    x[0, 0, 3] = 40.0
+    schema = FeatureSchema.from_only_categorical_indices([5], num_columns=7)
+    pipeline = TorchPreprocessingPipeline(
+        steps=[
+            (TorchSoftClipOutliersStep(n_sigma=2.0), {FeatureModality.NUMERICAL}),
+            (TorchShuffleFeaturesStep("shuffle", 0, random_state=3), None),
+        ]
+    )
+    before = x.clone()
+    expected = pipeline(x, feature_schema=schema, num_train_rows=9)
+    torch.testing.assert_close(x, before, rtol=0, atol=0)
+
+    actual = pipeline(x, feature_schema=schema, num_train_rows=9, consume_input=True)
+
+    assert actual.x.data_ptr() == x.data_ptr()
+    torch.testing.assert_close(actual.x, expected.x, rtol=0, atol=0)
+    assert actual.feature_schema == expected.feature_schema
+
+
+class LegacySignatureStep(MockStep):
+    """A step whose `fit_transform` override predates the `in_place` keyword."""
+
+    @override
+    def fit_transform(
+        self,
+        x: torch.Tensor,
+        column_indices: list[int],
+        num_train_rows: int,
+        fitted_cache: dict[str, torch.Tensor] | None = None,
+    ) -> TorchPreprocessingStepResult:
+        return super().fit_transform(x, column_indices, num_train_rows, fitted_cache)
+
+
+def test__call__consume_input__step_without_in_place_keyword_runs() -> None:
+    schema = get_test_feature_schema(num_numericals=2, num_categoricals=1)
+    pipeline = TorchPreprocessingPipeline(
+        steps=[(LegacySignatureStep(factor=3.0), {FeatureModality.NUMERICAL})]
+    )
+
+    expected = pipeline(torch.ones(10, 1, 3), schema, num_train_rows=5)
+    actual = pipeline(
+        torch.ones(10, 1, 3), schema, num_train_rows=5, consume_input=True
+    )
+
+    torch.testing.assert_close(actual.x, expected.x)
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
+@pytest.mark.parametrize("indices", [[0, 1, 2, 3, 4, 6], [6, 1, 4, 2]])
+def test__fit_transform_column_blocks__on_a_device__match_fit_transform(
+    use_cache: bool, indices: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pipeline_interface, "IN_PLACE_BLOCK_BYTES", 12 * 2 * 4 * 2)
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(12, 2, 7, generator=generator)
+    x[0, 0, 3] = 40.0
+    x[5, 1, 6] = -30.0
+    step = TorchSoftClipOutliersStep(n_sigma=2.0)
+    expected = step.fit_transform(x.clone(), indices, num_train_rows=9)
+    cache = expected.fitted_cache if use_cache else None
+
+    actual = step._fit_transform_column_blocks(
+        x, indices, 9, cache, torch.device("cpu")
+    )
+
+    assert actual.x.data_ptr() == x.data_ptr()
+    assert torch.equal(actual.x, expected.x)
+    assert actual.fitted_cache is not None
+    assert expected.fitted_cache is not None
+    for key, value in expected.fitted_cache.items():
+        assert torch.equal(actual.fitted_cache[key], value)
+
+
+@pytest.mark.parametrize("block_width", [1, 2, 5])
+def test__fit_transform__in_place_column_blocks__equal_the_whole_fit(
+    block_width: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows, batch, columns = 301, 2, 13
+    monkeypatch.setattr(
+        pipeline_interface, "IN_PLACE_BLOCK_BYTES", block_width * rows * batch * 4
+    )
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(rows, batch, columns, generator=generator) * 3 + 1
+    x[::7, 0, 4] = float("nan")
+    x[3, 1, 9] = 60.0
+    x[11, 0, 2] = -45.0
+    indices = [0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12]
+    step = TorchSoftClipOutliersStep(n_sigma=2.0)
+    whole = step.fit_transform(x, indices, num_train_rows=200)
+
+    blocks = step.fit_transform(x.clone(), indices, num_train_rows=200, in_place=True)
+
+    assert whole.fitted_cache is not None
+    assert blocks.fitted_cache is not None
+    for key, value in whole.fitted_cache.items():
+        assert torch.equal(blocks.fitted_cache[key], value)
+    assert torch.equal(blocks.x.nan_to_num(), whole.x.nan_to_num())
+    assert torch.equal(blocks.x.isnan(), whole.x.isnan())
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "same"),
+    [
+        ("cpu", "cpu", True),
+        ("cpu", "cpu:0", True),
+        ("mps", "mps:0", True),
+        ("mps:0", "mps", True),
+        ("cuda:0", "cuda:1", False),
+        ("cuda:1", "cuda:1", True),
+        ("cpu", "cuda", False),
+        ("mps", "cpu", False),
+    ],
+)
+def test__same_device__index_none_is_the_current_one(
+    a: str, b: str, *, same: bool
+) -> None:
+    assert pipeline_interface._same_device(torch.device(a), torch.device(b)) is same
+
+
+def test__extract_inf_masks__scan_device__matches_the_host_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pipeline_interface, "DEVICE_BLOCK_BYTES", 3 * 2 * 5 * 4)
+    x = torch.randn(10, 2, 5, generator=torch.Generator().manual_seed(0))
+    x[7, 1, 2] = float("inf")
+    x[0, 0, 4] = -float("inf")
+    schema = FeatureSchema.from_only_categorical_indices([], num_columns=5)
+    expected_x = x.clone()
+    expected = pipeline_interface._extract_inf_masks(expected_x, schema)
+
+    actual = pipeline_interface._extract_inf_masks(
+        x, schema, scan_device=torch.device("cpu")
+    )
+
+    assert len(actual) == 2
+    assert list(actual) == list(expected)
+    for name, mask in expected.items():
+        torch.testing.assert_close(actual[name], mask, rtol=0, atol=0)
+    torch.testing.assert_close(x, expected_x, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test__call__host_input_with_compute_device__matches_the_device_input() -> None:
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(64, 1, 9, generator=generator)
+    x[0, 0, 3] = 40.0
+    x[9, 0, 2] = float("inf")
+    schema = FeatureSchema.from_only_categorical_indices([5], num_columns=9)
+    pipeline = TorchPreprocessingPipeline(
+        steps=[
+            (TorchSoftClipOutliersStep(n_sigma=2.0), {FeatureModality.NUMERICAL}),
+            (TorchShuffleFeaturesStep("shuffle", 0, random_state=3), None),
+        ]
+    )
+    device = torch.device("cuda")
+    expected = pipeline(x.to(device), feature_schema=schema, num_train_rows=50)
+
+    actual = pipeline(
+        x,
+        feature_schema=schema,
+        num_train_rows=50,
+        consume_input=True,
+        compute_device=device,
+    )
+
+    assert actual.x.device.type == "cpu"
+    torch.testing.assert_close(actual.x, expected.x.cpu(), equal_nan=True)
+    assert actual.feature_schema == expected.feature_schema
+
+
+def test__run_step__staged__shuffle_permutes_the_host_table() -> None:
+    x = torch.randn(10, 2, 7, generator=torch.Generator().manual_seed(0))
+    step = TorchShuffleFeaturesStep("shuffle", 0, random_state=3)
+    expected = step.fit_transform(x.clone(), list(range(7)), num_train_rows=6)
+
+    actual = pipeline_interface._run_step(
+        step,
+        x,
+        list(range(7)),
+        6,
+        None,
+        consume_input=True,
+        # Anything moved to `meta` would come back without values.
+        compute_device=torch.device("meta"),
+    )
+
+    assert actual.x.data_ptr() == x.data_ptr()
+    torch.testing.assert_close(actual.x, expected.x, rtol=0, atol=0)
+    assert actual.schema_permutation == expected.schema_permutation
+
+
+def _blockwise_pipeline(
+    *, keep_fitted_cache: bool = False
+) -> TorchPreprocessingPipeline:
+    """One step of each kind the block runners handle, on 10 numerical columns."""
+    return TorchPreprocessingPipeline(
+        keep_fitted_cache=keep_fitted_cache,
+        steps=[
+            (TorchSelectiveQuantileTransformerStep(20, [0, 1, 2]), None),
+            (TorchSelectiveSafePowerStep([3, 4]), None),
+            (TorchSelectiveSquashingScalerStep(3.0, [5, 6]), None),
+            (TorchSelectiveRobustScalerStep([7, 8]), None),
+            (TorchRandomSignFlipStep(random_state=0), {FeatureModality.NUMERICAL}),
+            (TorchShuffleFeaturesStep("shuffle", 0, random_state=3), None),
+        ],
+    )
+
+
+def _wide_input() -> torch.Tensor:
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(64, 1, 10, generator=generator) * torch.linspace(0.5, 20, 10)
+    x[3, 0, 4] = float("nan")
+    return x
+
+
+_TARGETS = [0, 2, 3, 5, 7, 8, 9]
+
+_ROUNDING = {"rtol": 1e-6, "atol": 1e-6}
+"""How far a fit may move with the columns fitted beside it: reductions over rows can
+round differently on some platforms."""
+
+_FITS_UP_TO_ROUNDING = (TorchSelectiveQuantileTransformerStep,)
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        TorchSelectiveQuantileTransformerStep(20, _TARGETS),
+        TorchSelectiveSafePowerStep(_TARGETS),
+        TorchSelectiveSquashingScalerStep(3.0, _TARGETS),
+        TorchSelectiveRobustScalerStep(_TARGETS),
+        TorchSoftClipOutliersStep(n_sigma=3.0),
+    ],
+    ids=["quantile", "safepower", "squashing", "robust", "soft_clip"],
+)
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test__fit_transform_column_blocks__columnwise_step__matches_fit_transform(
+    step: TorchPreprocessingStep, monkeypatch: pytest.MonkeyPatch, batch_size: int
+) -> None:
+    # Three columns of 64 float32 rows per batch entry per block: three blocks for
+    # seven targets. Safe power fits chunks of 2 flattened columns of 50 train rows.
+    monkeypatch.setattr(
+        pipeline_interface, "IN_PLACE_BLOCK_BYTES", 3 * 64 * batch_size * 4
+    )
+    monkeypatch.setattr(
+        "tabpfn.preprocessing.torch.torch_safe_power_transformer._CHUNK_TARGET_BYTES",
+        2 * 8 * 6 * 50,
+    )
+    x = torch.cat([_wide_input() * (1 + b) for b in range(batch_size)], dim=1)
+    expected = step.fit_transform(x.clone(), _TARGETS, num_train_rows=50)
+
+    actual = step._fit_transform_column_blocks(
+        x, _TARGETS, 50, None, torch.device("cpu")
+    )
+
+    # Safe power flattens a batch into its columns, so its chunks cross the tables
+    # of a batch, which column blocks cannot follow.
+    rounds = isinstance(step, _FITS_UP_TO_ROUNDING) or (
+        isinstance(step, TorchSelectiveSafePowerStep) and batch_size > 1
+    )
+    tolerance = _ROUNDING if rounds else {"rtol": 0, "atol": 0}
+    assert actual.x.data_ptr() == x.data_ptr()
+    torch.testing.assert_close(actual.x, expected.x, equal_nan=True, **tolerance)
+    assert actual.fitted_cache is not None
+    assert expected.fitted_cache is not None
+    for key, value in expected.fitted_cache.items():
+        torch.testing.assert_close(actual.fitted_cache[key], value, **tolerance)
+
+
+@pytest.mark.parametrize("num_train_rows", [50, 10])
+@pytest.mark.parametrize("staged", [False, True])
+def test__fit_transform__safepower_in_column_blocks__equals_the_whole_fit(
+    monkeypatch: pytest.MonkeyPatch, *, staged: bool, num_train_rows: int
+) -> None:
+    # Fit chunks of 2 columns of 50 train rows, 10 of 10; blocks of 3 columns of all
+    # 64 rows. A block that ended inside a chunk would split it, and a block of a
+    # whole chunk of 10 would exceed its budget.
+    monkeypatch.setattr(
+        "tabpfn.preprocessing.torch.torch_safe_power_transformer._CHUNK_TARGET_BYTES",
+        2 * 8 * 6 * 50,
+    )
+    monkeypatch.setattr(pipeline_interface, "IN_PLACE_BLOCK_BYTES", 3 * 64 * 4)
+    monkeypatch.setattr(pipeline_interface, "DEVICE_BLOCK_BYTES", 3 * 64 * 4)
+    x = _wide_input()
+    step = TorchSelectiveSafePowerStep(_TARGETS)
+    expected = step.fit_transform(x.clone(), _TARGETS, num_train_rows=num_train_rows)
+    transformed_widths: list[int] = []
+    transform = step._transform
+
+    def recording_transform(
+        x: torch.Tensor, fitted_cache: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor | None, FeatureModality | None]:
+        transformed_widths.append(x.shape[-1])
+        return transform(x, fitted_cache)
+
+    monkeypatch.setattr(step, "_transform", recording_transform)
+
+    if staged:
+        actual = pipeline_interface._fit_transform_on_device(
+            step, x, _TARGETS, num_train_rows, None, torch.device("cpu")
+        )
+    else:
+        actual = step.fit_transform(
+            x, _TARGETS, num_train_rows=num_train_rows, in_place=True
+        )
+
+    assert max(transformed_widths) <= 3
+    torch.testing.assert_close(actual.x, expected.x, rtol=0, atol=0, equal_nan=True)
+    assert actual.fitted_cache is not None
+    assert expected.fitted_cache is not None
+    for key, value in expected.fitted_cache.items():
+        assert torch.equal(actual.fitted_cache[key], value)
+
+
+_SELECTIVE_STEPS = [
+    lambda: TorchSelectiveQuantileTransformerStep(20, _TARGETS),
+    lambda: TorchSelectiveSafePowerStep(_TARGETS),
+    lambda: TorchSelectiveSquashingScalerStep(3.0, _TARGETS),
+    lambda: TorchSelectiveRobustScalerStep(_TARGETS),
+]
+_SELECTIVE_IDS = ["quantile", "safepower", "squashing", "robust"]
+
+
+@pytest.mark.parametrize("make_step", _SELECTIVE_STEPS, ids=_SELECTIVE_IDS)
+def test__fit_transform__selective_step_in_place__writes_into_x(
+    make_step: typing.Callable[[], TorchPreprocessingStep],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pipeline_interface, "IN_PLACE_BLOCK_BYTES", 3 * 64 * 4)
+    x = _wide_input()
+    expected = make_step().fit_transform(x.clone(), _TARGETS, num_train_rows=50)
+
+    step = make_step()
+
+    actual = step.fit_transform(x, _TARGETS, num_train_rows=50, in_place=True)
+
+    tolerance = (
+        _ROUNDING if isinstance(step, _FITS_UP_TO_ROUNDING) else {"rtol": 0, "atol": 0}
+    )
+    assert actual.x.data_ptr() == x.data_ptr()
+    torch.testing.assert_close(actual.x, expected.x, equal_nan=True, **tolerance)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
+@pytest.mark.parametrize("in_place", [False, True])
+@pytest.mark.parametrize("make_step", _SELECTIVE_STEPS, ids=_SELECTIVE_IDS)
+def test__fit_transform__selective_step_on_mps__matches_cpu(
+    make_step: typing.Callable[[], TorchPreprocessingStep], *, in_place: bool
+) -> None:
+    x = _wide_input()
+    expected = make_step().fit_transform(x.clone(), _TARGETS, num_train_rows=50)
+
+    actual = make_step().fit_transform(
+        x.to("mps"), _TARGETS, num_train_rows=50, in_place=in_place
+    )
+
+    assert actual.x.device.type == "mps"
+    torch.testing.assert_close(
+        actual.x.cpu(), expected.x, rtol=0, atol=0, equal_nan=True
+    )
+
+
+def test__run_step__staged__sign_flip_writes_into_the_host_table() -> None:
+    x = _wide_input()
+    step = TorchRandomSignFlipStep(random_state=0)
+    expected = step.fit_transform(x.clone(), _TARGETS, num_train_rows=50)
+
+    actual = pipeline_interface._run_step(
+        step,
+        x,
+        _TARGETS,
+        50,
+        None,
+        consume_input=True,
+        # Anything moved to `meta` would come back without values.
+        compute_device=torch.device("meta"),
+    )
+
+    assert actual.x.data_ptr() == x.data_ptr()
+    torch.testing.assert_close(actual.x, expected.x, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test__call__host_table__matches_the_device_table() -> None:
+    x = _wide_input()
+    schema = FeatureSchema.from_only_categorical_indices([], num_columns=10)
+    device = torch.device("cuda")
+    expected = _blockwise_pipeline()(x.to(device), schema, num_train_rows=50)
+
+    actual = _blockwise_pipeline()(
+        x.clone(),
+        schema,
+        num_train_rows=50,
+        consume_input=True,
+        compute_device=device,
+    )
+
+    assert actual.x.device.type == "cpu"
+    torch.testing.assert_close(actual.x, expected.x.cpu(), equal_nan=True, **_ROUNDING)
+
+
+@pytest.mark.parametrize("use_fitted_cache", [False, True])
+def test__call__staged_on_the_cpu__matches_the_whole_table(
+    monkeypatch: pytest.MonkeyPatch, *, use_fitted_cache: bool
+) -> None:
+    """The staged path, with the CPU standing in for a separate compute device."""
+    monkeypatch.setattr(pipeline_interface, "_same_device", lambda _a, _b: False)
+    monkeypatch.setattr(pipeline_interface, "IN_PLACE_BLOCK_BYTES", 2 * 64 * 4)
+    monkeypatch.setattr(pipeline_interface, "DEVICE_BLOCK_BYTES", 10 * 10 * 4)
+    x = _wide_input()
+    x[7, 0, 1] = float("inf")
+    schema = FeatureSchema.from_only_categorical_indices([], num_columns=10)
+    whole = _blockwise_pipeline(keep_fitted_cache=True)
+    staged = _blockwise_pipeline(keep_fitted_cache=True)
+    expected = whole(x.clone(), schema, num_train_rows=50)
+    actual = staged(
+        x.clone(),
+        schema,
+        num_train_rows=50,
+        consume_input=True,
+        compute_device=torch.device("cpu"),
+    )
+    if use_fitted_cache:
+        x_test = x[50:] * 1.5
+        expected = whole(
+            x_test.clone(), schema, num_train_rows=0, use_fitted_cache=True
+        )
+        actual = staged(
+            x_test.clone(),
+            schema,
+            num_train_rows=0,
+            use_fitted_cache=True,
+            consume_input=True,
+            compute_device=torch.device("cpu"),
+        )
+
+    # Safepower's fit moves slightly with the columns fitted beside it.
+    torch.testing.assert_close(actual.x, expected.x, equal_nan=True, **_ROUNDING)
+    assert actual.feature_schema == expected.feature_schema
+
+
+def test__call__staged__fingerprints_the_table_where_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pipeline_interface, "_same_device", lambda _a, _b: False)
+    x = _wide_input()
+    schema = FeatureSchema.from_only_categorical_indices([], num_columns=10)
+    expected = TorchPreprocessingPipeline(
+        steps=[(TorchAddFingerprintFeaturesStep(), None)]
+    )(x.clone(), schema, num_train_rows=50)
+
+    actual = TorchPreprocessingPipeline(
+        steps=[(TorchAddFingerprintFeaturesStep(), None)]
+    )(
+        x.clone(),
+        schema,
+        num_train_rows=50,
+        consume_input=True,
+        compute_device=torch.device("cpu"),
+    )
+
+    torch.testing.assert_close(actual.x, expected.x, equal_nan=True, rtol=0, atol=0)
+    assert actual.feature_schema == expected.feature_schema
+
+
+def test__call__staged__rejects_a_step_without_a_block_runner_before_any_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline = TorchPreprocessingPipeline(
+        steps=[
+            (TorchSelectiveRobustScalerStep([0, 1]), None),
+            (TorchAddSVDFeaturesStep(random_state=0), None),
+        ]
+    )
+    ran: list[str] = []
+    monkeypatch.setattr(
+        pipeline_interface, "_run_step", lambda step, *_, **__: ran.append(step)
+    )
+    schema = FeatureSchema.from_only_categorical_indices([], num_columns=10)
+
+    with pytest.raises(
+        ValueError, match=r"TorchAddSVDFeaturesStep cannot run by .*pull/1427"
+    ):
+        pipeline(
+            _wide_input(),
+            schema,
+            num_train_rows=50,
+            consume_input=True,
+            # A device unlike `x`'s; nothing is moved there before the check.
+            compute_device=torch.device("meta"),
+        )
+    assert ran == []
+
+
+def test__run_step__staged__moves_wide_blocks_and_computes_in_narrow_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pipeline_interface, "DEVICE_BLOCK_BYTES", 6 * 64 * 4)
+    monkeypatch.setattr(pipeline_interface, "IN_PLACE_BLOCK_BYTES", 2 * 64 * 4)
+    step = TorchSoftClipOutliersStep(n_sigma=3.0)
+    widths: list[int] = []
+    fit, transform = step._fit, step._transform
+
+    def spy_fit(x: torch.Tensor) -> dict[str, torch.Tensor]:
+        widths.append(x.shape[-1])
+        return fit(x)
+
+    def spy_transform(x: torch.Tensor, **kwargs: typing.Any) -> typing.Any:
+        widths.append(x.shape[-1])
+        return transform(x, **kwargs)
+
+    moved: list[int] = []
+    run_blocks = step._fit_transform_column_blocks
+
+    def spy_blocks(x: torch.Tensor, *args: typing.Any) -> typing.Any:
+        moved.append(x.shape[-1])
+        return run_blocks(x, *args)
+
+    monkeypatch.setattr(step, "_fit", spy_fit)
+    monkeypatch.setattr(step, "_transform", spy_transform)
+    monkeypatch.setattr(step, "_fit_transform_column_blocks", spy_blocks)
+
+    pipeline_interface._run_step(
+        step,
+        _wide_input(),
+        _TARGETS,
+        50,
+        None,
+        consume_input=True,
+        compute_device=torch.device("cpu"),
+    )
+
+    assert moved == [6, 1]
+    assert max(widths) == 2
+
+
+def test__run_step__mps__computes_safepower_on_the_cpu() -> None:
+    """MPS has no float64, so safepower's blocks stay on the CPU."""
+    step = TorchSelectiveSafePowerStep(_TARGETS)
+    x = _wide_input()
+    expected = step.fit_transform(x.clone(), _TARGETS, num_train_rows=50)
+
+    actual = pipeline_interface._run_step(
+        step,
+        x,
+        _TARGETS,
+        50,
+        None,
+        consume_input=True,
+        compute_device=torch.device("mps"),
+    )
+
+    torch.testing.assert_close(actual.x, expected.x, rtol=0, atol=0, equal_nan=True)
+
+
+def test__columnwise_step__overriding_fit_transform__raises() -> None:
+    with pytest.raises(TypeError, match="columnwise"):
+
+        class _Overriding(TorchSelectiveRobustScalerStep):
+            @override
+            def fit_transform(
+                self, *args: typing.Any, **kwargs: typing.Any
+            ) -> TorchPreprocessingStepResult:
+                return super().fit_transform(*args, **kwargs)

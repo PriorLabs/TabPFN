@@ -32,6 +32,8 @@ from tabpfn.constants import ModelVersion
 from tabpfn.inference_config import DEFAULT_SOFTMAX_TEMPERATURE, InferenceConfig
 from tabpfn.preprocessing import PreprocessorConfig
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _get_minimal_v2_config() -> tabpfn_v2.TabPFNV2Config:
     return tabpfn_v2.TabPFNV2Config(

@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import pathlib
 import typing
+import warnings
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Literal
+from inspect import signature
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -43,9 +46,45 @@ from tabpfn.model_loading import (
     load_model_criterion_config,
     resolve_model_version,
 )
-from tabpfn.preprocessing.clean import clean_data_transform
-from tabpfn.preprocessing.datamodel import FeatureModality
+from tabpfn.preprocessing.clean import (
+    DELETING_COLUMNS_COPIES,
+    ColumnRangeEncoders,
+    check_fit_input,
+    clean_data,
+    clean_data_transform,
+    coerce_nullable_dtypes_to_numpy,
+    column_range,
+    delete_columns,
+    empty_fit_frame,
+    is_private_copy,
+    mark_fit_memory,
+    may_overwrite_fit_input,
+    may_write_fit_memory,
+    narrow_fit_input_in_place,
+    overwriting_fit_input,
+    release_rows,
+)
+from tabpfn.preprocessing.configs import (
+    FeatureSubsamplingMethod,
+    SampleSubsamplingMethod,
+)
+from tabpfn.preprocessing.datamodel import (
+    FeatureModality,
+    FeatureSchema,
+    build_input_feature_names,
+)
 from tabpfn.preprocessing.datetimes import DateTransformer
+from tabpfn.preprocessing.ensemble import (
+    draw_fit_rows,
+    scale_n_estimators_for_feature_coverage,
+)
+from tabpfn.preprocessing.group_ids import as_group_feature
+from tabpfn.preprocessing.modality_detection import (
+    named_feature_modalities,
+    warn_on_text,
+)
+from tabpfn.preprocessing.pipeline_factory import pipelines_keep_float32
+from tabpfn.preprocessing.source_decisions import SourceDecisions
 from tabpfn.preprocessing.text import TextTransformer
 from tabpfn.utils import (
     DevicesSpecification,
@@ -54,15 +93,30 @@ from tabpfn.utils import (
 )
 from tabpfn.validation import (
     check_input_shape_matches,
+    ensure_compatible_fit_columns,
+    ensure_compatible_fit_inputs,
+    ensure_compatible_fit_inputs_sklearn,
     ensure_compatible_predict_input_sklearn,
     validate_categorical_features_indices,
+    validate_dataset_size,
 )
 
 if TYPE_CHECKING:
-    from tabpfn.architectures.interface import Architecture, ArchitectureConfig
+    from collections.abc import Callable, Iterator
+
+    from tabpfn.architectures.interface import (
+        Architecture,
+        ArchitectureConfig,
+        AttentionReadout,
+    )
+    from tabpfn.architectures.kv_cache import KVCachePrecision
     from tabpfn.classifier import TabPFNClassifier
-    from tabpfn.constants import MemorySavingMode
+    from tabpfn.constants import MemorySavingMode, YType
+    from tabpfn.inference import _PerDeviceModelCache
     from tabpfn.preprocessing.ensemble import TabPFNEnsemblePreprocessor
+    from tabpfn.preprocessing.steps.preprocessing_helpers import (
+        OrderPreservingColumnTransformer,
+    )
     from tabpfn.regressor import TabPFNRegressor
 
 
@@ -120,6 +174,7 @@ def initialize_tabpfn_model(
     *,
     softmax_temperature_override: float | None = None,
     n_estimators_override: int | None = None,
+    average_before_softmax_override: bool | None = None,
     devices: Sequence[torch.device] | None = None,
     force_inference_dtype: torch.dtype | None = None,
 ) -> tuple[
@@ -143,6 +198,7 @@ def initialize_tabpfn_model(
             checkpoints are allowed to disagree on their temperature; the override
             itself is applied by the caller.
         n_estimators_override: Likewise for the number of estimators.
+        average_before_softmax_override: Likewise for the ensemble averaging order.
         devices: Where the caller will place the models; part of the cache key.
         force_inference_dtype: The dtype the caller will cast them to; likewise.
 
@@ -162,7 +218,10 @@ def initialize_tabpfn_model(
     ):
         specs = typing.cast("list[ModelSpecs]", model_path)
         _assert_inference_configs_equal(
-            specs, softmax_temperature_override, n_estimators_override
+            specs,
+            softmax_temperature_override,
+            n_estimators_override,
+            average_before_softmax_override=average_before_softmax_override,
         )
         norm_criterion = None
         if which == "regressor":
@@ -211,6 +270,7 @@ def initialize_tabpfn_model(
                     download_if_not_exists=download_if_not_exists,
                     softmax_temperature_override=softmax_temperature_override,
                     n_estimators_override=n_estimators_override,
+                    average_before_softmax_override=average_before_softmax_override,
                     devices=devices,
                     force_inference_dtype=force_inference_dtype,
                 )
@@ -227,6 +287,7 @@ def initialize_tabpfn_model(
                     download_if_not_exists=download_if_not_exists,
                     softmax_temperature_override=softmax_temperature_override,
                     n_estimators_override=n_estimators_override,
+                    average_before_softmax_override=average_before_softmax_override,
                     devices=devices,
                     force_inference_dtype=force_inference_dtype,
                 )
@@ -251,6 +312,8 @@ def _assert_inference_configs_equal(
     model_specs: list[ModelSpecs],
     softmax_temperature_override: float | None,
     n_estimators_override: int | None,
+    *,
+    average_before_softmax_override: bool | None,
 ) -> None:
     # A mismatch in an overridable field is reported separately, as the user can fix
     # those by naming a value.
@@ -266,6 +329,7 @@ def _assert_inference_configs_equal(
         overrides={
             "SOFTMAX_TEMPERATURE": softmax_temperature_override,
             "N_ESTIMATORS": n_estimators_override,
+            "AVERAGE_BEFORE_SOFTMAX": average_before_softmax_override,
         },
     )
 
@@ -329,8 +393,10 @@ def create_inference_engine(  # noqa: PLR0913
     task_type: str,
     inference_mode: bool = True,
     keep_cache_on_device: bool = True,
-    kv_cache_precision: Literal["auto", "int8", "fp8", "adaptive"] | None = None,
+    kv_cache_precision: KVCachePrecision | None = None,
+    kv_cache_on_host: bool | None = None,
     enable_torch_compile: bool = False,
+    model_caches: list[_PerDeviceModelCache] | None = None,
 ) -> InferenceEngine:
     """Create the appropriate TabPFN inference engine based on `fit_mode`.
 
@@ -369,6 +435,14 @@ def create_inference_engine(  # noqa: PLR0913
             semantics); ``"auto"`` keeps the computed dtype; ``"adaptive"``
             stores the grid an attention backend already rounded the keys and
             values to (``kv_grid_dtype``), else ``"int8"``.
+        kv_cache_on_host: Only for ``fit_mode="fit_with_cache"``. Whether the KV
+            cache keeps its keys and values in host memory, from where a predict
+            copies to the device only what it reads. ``None`` (default) lets the
+            architecture decide; an architecture whose cache cannot be read from
+            host memory ignores it.
+        model_caches: Per-device copies of `models` to use instead of creating
+            new ones. Engines given the same caches share one copy of the weights
+            on every device.
     """
     if fit_mode == "low_memory":
         return InferenceEngineOnDemand(
@@ -381,6 +455,7 @@ def create_inference_engine(  # noqa: PLR0913
             force_inference_dtype=forced_inference_dtype_,
             save_peak_mem=memory_saving_mode,
             enable_torch_compile=enable_torch_compile,
+            model_caches=model_caches,
         )
     if fit_mode == "fit_preprocessors":
         return InferenceEngineCachePreprocessing(
@@ -394,6 +469,7 @@ def create_inference_engine(  # noqa: PLR0913
             save_peak_mem=memory_saving_mode,
             inference_mode=inference_mode,
             enable_torch_compile=enable_torch_compile,
+            model_caches=model_caches,
         )
     if fit_mode == "fit_with_cache":
         return InferenceEngineExplicitKVCache(
@@ -409,7 +485,9 @@ def create_inference_engine(  # noqa: PLR0913
             task_type=task_type,
             keep_cache_on_device=keep_cache_on_device,
             kv_cache_precision=kv_cache_precision,
+            kv_cache_on_host=kv_cache_on_host,
             enable_torch_compile=enable_torch_compile,
+            model_caches=model_caches,
         )
     if fit_mode == "batched":
         raise ValueError(
@@ -485,6 +563,732 @@ def expand_dates_and_text(
     )
 
 
+def transform_columns(
+    model: TabPFNClassifier | TabPFNRegressor, X: XType
+) -> tuple[XType, np.ndarray | None]:
+    """Apply the group, date and text transformers fitted on the fit input.
+
+    Returns:
+        The transformed input, and each row's group within `X` when the
+        predictions are to be pooled per group, else `None`.
+    """
+    groups = model.group_encoder_.row_groups(X)
+    X = model.group_encoder_.transform(X)
+    X = model.date_transformer_.transform(X)
+    X = model.text_transformer_.transform(X)
+    if groups is None:
+        return X, None
+    X = model.group_aggregator_.transform(X, groups)
+    return X, groups if model.group_aggregator_.pool_ else None
+
+
+def cleaned_table_dtype(estimator: TabPFNClassifier | TabPFNRegressor) -> np.dtype:
+    """The dtype of the cleaned fit table: float32 if every member reads float32.
+
+    A member reads float32 when the model takes float32 and the member's CPU pipeline
+    only selects, reorders, compares and encodes values. Its values then reach the
+    model as they would from a float64 table. Its decisions can still differ, because
+    different values can round to the same float32. `SourceDecisions` takes those
+    decisions before the cast to float32.
+    """
+    if estimator.tuning_config is not None:
+        # Tuning's holdout models fit their members on this table without
+        # `SourceDecisions`, so they take their decisions on its values.
+        return np.dtype(np.float64)
+    config = estimator.inference_config_
+    reads_float32 = estimator.forced_inference_dtype_ in (
+        None,
+        torch.float32,
+    ) and pipelines_keep_float32(
+        config.PREPROCESS_TRANSFORMS,
+        polynomial_features=config.POLYNOMIAL_FEATURES,
+        add_fingerprint_feature=config.FINGERPRINT_FEATURE,
+        enable_gpu_preprocessing=config.ENABLE_GPU_PREPROCESSING,
+    )
+    return np.dtype(np.float32 if reads_float32 else np.float64)
+
+
+def validate_and_clean_fit_input(
+    estimator: TabPFNClassifier | TabPFNRegressor,
+    X: XType,
+    y: YType,
+    *,
+    X_given: XType,
+    feature_names: list[str] | None,
+    categorical_indices: list[int] | None,
+    group_feature_index: int | None,
+    ensure_y_numeric: bool,
+    random_state: int | np.random.Generator,
+    may_cast_to_float32: bool,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    str | None,
+    FeatureSchema,
+    OrderPreservingColumnTransformer | ColumnRangeEncoders,
+    SourceDecisions | None,
+]:
+    """Validate the expanded fit input, decide its modalities and clean it.
+
+    Args:
+        estimator: The estimator being fit.
+        X: The fit input after date, text and group expansion.
+        y: The targets.
+        X_given: The input the caller passed to `fit`.
+        feature_names: `X`'s column labels, `None` for an array.
+        categorical_indices: Positions in `X` declared categorical.
+        group_feature_index: Position of the group feature. It is cleaned as
+            numerical and then marked categorical.
+        ensure_y_numeric: Whether the targets must be numeric.
+        random_state: The seed the ensemble preprocessor draws its rows with.
+        may_cast_to_float32: Whether the caller passes the returned decisions on to
+            the ensemble. If not, the table is float64.
+
+    Returns:
+        The cleaned table, the validated targets, the targets' name if `y` is a
+        `Series`, the feature schema, the fitted encoders that `clean_predict_input`
+        applies again, and the ensemble's decisions taken before the cast to float32
+        (`None` if the input was not cast).
+    """
+    config = estimator.inference_config_
+    dtype = (
+        cleaned_table_dtype(estimator) if may_cast_to_float32 else np.dtype(np.float64)
+    )
+    if dtype == np.float32 and _rows_of(X) > _FLOAT32_EXACT_INTEGERS:
+        # Category and group codes count up from 0 and are fewer than the rows. So
+        # only an input with more rows can have a code that float32 cannot hold.
+        dtype = np.dtype(np.float64)
+    min_samples = config.MIN_NUMBER_SAMPLES_FOR_CATEGORICAL_INFERENCE
+    thresholds = {
+        "min_samples_for_inference": min_samples,
+        "max_unique_for_category": config.MAX_UNIQUE_FOR_CATEGORICAL_FEATURES,
+        "min_unique_for_numerical": config.MIN_UNIQUE_FOR_NUMERICAL_FEATURES,
+        "min_cardinality_for_text": config.MIN_CARDINALITY_FOR_TEXT,
+    }
+    passthrough_inf = estimator.get_inference_config().PASSTHROUGH_INF
+    check_fit_input(X_given)
+    if not _cleans_by_column_ranges(X, dtype):
+        X, y, y_name = ensure_compatible_fit_inputs(
+            X,
+            y,
+            estimator=estimator,
+            max_num_samples=config.MAX_NUMBER_OF_SAMPLES,
+            max_num_features=config.MAX_NUMBER_OF_FEATURES,
+            max_cpu_samples=config.MAX_CPU_SAMPLES,
+            ignore_pretraining_limits=estimator.ignore_pretraining_limits,
+            ensure_y_numeric=ensure_y_numeric,
+            devices=estimator.devices_,
+        )
+        feature_schema = named_feature_modalities(
+            X,
+            build_input_feature_names(feature_names, X.shape[1]),
+            provided_categorical_indices=categorical_indices,
+            **thresholds,
+        )
+        # Warn from here, as the range path does, so that the warning's `stacklevel`
+        # points at the caller's `fit` in both paths.
+        warn_on_text(feature_schema)
+        # Numerical through cleaning, so neither the ordinal encoder nor the
+        # constant-column restore rewrites an unseen group's NaN; categorical
+        # after it, whatever the number of groups.
+        feature_schema = as_group_feature(
+            feature_schema, group_feature_index, FeatureModality.NUMERICAL
+        )
+        X, encoder, feature_schema = clean_data(
+            X=X,
+            feature_schema=feature_schema,
+            passthrough_inf=passthrough_inf,
+            overwrite_input=may_overwrite_fit_input(X, X_given),
+        )
+        decisions = None
+        if X.dtype != dtype and dtype == np.float32:
+            decisions = _source_decisions(estimator, y, X.shape, random_state)
+            decisions.take(0, X)
+            X = X.astype(np.float32)
+        if not is_private_copy(X, X_given):
+            # The fitted model can read the caller's memory without a copy, so no
+            # later fit may write into it.
+            mark_fit_memory(X, overwritten=False)
+        return (
+            X,
+            y,
+            y_name,
+            as_group_feature(
+                feature_schema, group_feature_index, FeatureModality.CATEGORICAL
+            ),
+            encoder,
+            decisions,
+        )
+
+    y_name = str(y.name) if isinstance(y, pd.Series) else None
+    _n_rows, n_columns = X.shape
+    cleaner = _RangeCleaner(
+        estimator=estimator,
+        X=X,
+        names=build_input_feature_names(feature_names, n_columns),
+        declared=sorted(categorical_indices or ()),
+        group_feature_index=group_feature_index,
+        thresholds=thresholds,
+        passthrough_inf=passthrough_inf,
+        check_finite=_whole_table_checks_finite(X),
+    )
+    # Validate the targets before the fit empties or overwrites the input, so that a
+    # fit that fails here leaves the input unchanged.
+    y = cleaner.validate_targets(y, ensure_y_numeric=ensure_y_numeric)
+    decisions = (
+        _source_decisions(estimator, y, X.shape, random_state)
+        if dtype == np.float32 and _has_wider_columns(X)
+        else None
+    )
+    table, ranges, feature_schema = _clean_into_table(
+        dataclasses.replace(cleaner, decisions=decisions), X_given, dtype
+    )
+    warn_on_text(feature_schema)
+    return (
+        table,
+        y,
+        y_name,
+        as_group_feature(
+            feature_schema, group_feature_index, FeatureModality.CATEGORICAL
+        ),
+        ColumnRangeEncoders(ranges=ranges, dtype=dtype),
+        decisions,
+    )
+
+
+@dataclasses.dataclass
+class _RangeCleaner:
+    """Validates the fit input, detects its modalities and cleans it, range by range."""
+
+    estimator: TabPFNClassifier | TabPFNRegressor
+    X: pd.DataFrame | np.ndarray
+    names: list[str]
+    declared: list[int]
+    group_feature_index: int | None
+    thresholds: dict[str, int]
+    passthrough_inf: bool
+    check_finite: bool
+    decisions: SourceDecisions | None = None
+    """The ensemble's decisions, taken on each range before the cast to float32."""
+
+    def validate_targets(self, y: YType, *, ensure_y_numeric: bool) -> np.ndarray:
+        """Validate `y` against the input and check the size limits."""
+        config = self.estimator.inference_config_
+        # Validate a numeric array whole and in place, because a range of it is a
+        # strided view that is slow to read. Validation converts a frame, so validate
+        # only its first column here, with the targets.
+        _, y = ensure_compatible_fit_inputs_sklearn(
+            self.X if isinstance(self.X, np.ndarray) else self.X.iloc[:, :1],
+            y,
+            estimator=self.estimator,
+            ensure_y_numeric=ensure_y_numeric,
+            check_finite=self.check_finite,
+        )
+        validate_dataset_size(
+            X=self.X,
+            y=y,
+            max_num_samples=config.MAX_NUMBER_OF_SAMPLES,
+            max_num_features=config.MAX_NUMBER_OF_FEATURES,
+            max_cpu_samples=config.MAX_CPU_SAMPLES,
+            devices=self.estimator.devices_,
+            ignore_pretraining_limits=self.estimator.ignore_pretraining_limits,
+        )
+        return np.asarray(y)
+
+    def clean(
+        self, part: XType, start: int, stop: int
+    ) -> tuple[np.ndarray, OrderPreservingColumnTransformer, list]:
+        """Clean `part`, the columns `start:stop`.
+
+        Returns:
+            The cleaned values, the fitted encoder and the features.
+        """
+        if not isinstance(self.X, np.ndarray):
+            part = ensure_compatible_fit_columns(
+                part, estimator=self.estimator, check_finite=self.check_finite
+            )
+        schema = named_feature_modalities(
+            part,
+            self.names[start:stop],
+            provided_categorical_indices=[
+                i - start for i in self.declared if start <= i < stop
+            ],
+            **self.thresholds,
+        )
+        group = self.group_feature_index
+        if group is not None and start <= group < stop:
+            schema = as_group_feature(schema, group - start, FeatureModality.NUMERICAL)
+        # `part` is a copy or a view of the caller's data. Cleaning does not write
+        # into it.
+        cleaned, encoder, schema = clean_data(
+            X=part, feature_schema=schema, passthrough_inf=self.passthrough_inf
+        )
+        if self.decisions is not None:
+            self.decisions.take(start, cleaned)
+        return cleaned, encoder, schema.features
+
+
+def _clean_into_table(
+    cleaner: _RangeCleaner, X_given: XType, dtype: np.dtype
+) -> tuple[
+    np.ndarray,
+    list[tuple[int, int, OrderPreservingColumnTransformer]],
+    FeatureSchema,
+]:
+    """Clean the fit input into a table of `dtype`, one range of columns at a time.
+
+    Inside `overwrite_fit_input()`, a wider array is cast to float32 in its own memory
+    to become the table, and a frame is freed as its columns are copied into the table.
+
+    Returns:
+        The table, the fitted encoder of each range and the schema.
+    """
+    X = cleaner.X
+    n_rows, n_columns = X.shape
+    if isinstance(X, np.ndarray):
+        ranges, feature_schema, encoded = _clean_array_ranges(cleaner)
+        # Cleaning keeps every value of a range that encodes no column. So the table
+        # is `X` cast to `dtype`, with the encoded ranges written over it. If no range
+        # is encoded and the caller gave `X` up, the cast is in the memory of `X`.
+        # Casting reads `X` row by row instead of in strided ranges.
+        table = (
+            narrow_fit_input_in_place(X)
+            if not encoded and _narrows_in_place(X, X_given, dtype)
+            else X.astype(dtype)
+        )
+        for start, stop, cleaned in encoded:
+            table[:, start:stop] = cleaned
+        return table, ranges, feature_schema
+    given_up = overwriting_fit_input() and isinstance(X_given, pd.DataFrame)
+    if given_up:
+        # Empty the caller's frame now, so that a fit that fails later leaves it
+        # empty, not partly cleaned. `cleaner.X` keeps the blocks until each is
+        # copied into the table.
+        if X is X_given:
+            cleaner = dataclasses.replace(cleaner, X=X.copy(deep=False))
+        empty_fit_frame(X_given)
+    table = np.empty((n_rows, n_columns), dtype=dtype)
+    ranges, feature_schema = _clean_ranges(
+        cleaner, table, release=given_up and not DELETING_COLUMNS_COPIES
+    )
+    return table, ranges, feature_schema
+
+
+def _rows_of(X: XType) -> int:
+    """The number of rows of `X`, without converting it.
+
+    An object without rows (e.g. sklearn's `_NotAnArray`, a 0-d array) counts as 0:
+    it is small enough to convert, and its conversion and validation come later.
+    """
+    if hasattr(X, "shape"):
+        return int(X.shape[0]) if len(X.shape) > 0 else 0
+    return len(X) if hasattr(X, "__len__") else 0
+
+
+def _has_wider_columns(X: pd.DataFrame | np.ndarray) -> bool:
+    """Whether `X` has a column whose dtype is not float32."""
+    dtypes = X.dtypes if isinstance(X, pd.DataFrame) else [X.dtype]
+    return any(dtype != np.float32 for dtype in dtypes)
+
+
+_FLOAT32_EXACT_INTEGERS = 2**24
+"""Float32 holds every integer up to this one exactly."""
+
+
+def _source_decisions(
+    estimator: TabPFNClassifier | TabPFNRegressor,
+    y: np.ndarray,
+    shape: tuple[int, int],
+    random_state: int | np.random.Generator,
+) -> SourceDecisions:
+    """The decisions, not yet taken, for the rows that the ensemble of `estimator`
+    draws with `random_state` from a cleaned fit input of `shape`.
+    """
+    config = estimator.inference_config_
+    n_rows, n_columns = shape
+    with warnings.catch_warnings():
+        # `fit` warns about the ensemble size later, when it sets the size.
+        warnings.simplefilter("ignore")
+        n_members = scale_n_estimators_for_feature_coverage(
+            n_estimators=resolved_n_estimators(estimator),
+            n_total_features=n_columns,
+            preprocessor_configs=config.PREPROCESS_TRANSFORMS,
+            auto_scale_n_estimators=estimator.auto_scale_n_estimators,
+        )
+    member_rows, importance_rows = draw_fit_rows(
+        random_state=random_state,
+        n_members=n_members,
+        n_samples=n_rows,
+        n_features=n_columns,
+        y=np.asarray(y),
+        task_type=estimator.estimator_type,
+        max_features_per_estimator=[
+            c.max_features_per_estimator for c in config.PREPROCESS_TRANSFORMS
+        ],
+        feature_subsampling_method=FeatureSubsamplingMethod(
+            config.FEATURE_SUBSAMPLING_METHOD
+        ),
+        importance_top_k_count=config.FEATURE_SUBSAMPLING_IMPORTANCE_TOP_K_COUNT,
+        subsample_samples=config.SUBSAMPLE_SAMPLES,
+        sample_subsampling_method=SampleSubsamplingMethod(
+            config.SAMPLE_SUBSAMPLING_METHOD
+        ),
+    )
+    return SourceDecisions.for_rows(member_rows, importance_rows, n_columns)
+
+
+def _clean_array_ranges(
+    cleaner: _RangeCleaner,
+) -> tuple[
+    list[tuple[int, int, OrderPreservingColumnTransformer]],
+    FeatureSchema,
+    list[tuple[int, int, np.ndarray]],
+]:
+    """Clean a numeric array one range of columns at a time.
+
+    Returns:
+        The fitted encoder of each range, the schema, and the cleaned values of the
+        ranges that encode a column. Cleaning does not change the other ranges.
+    """
+    ranges, features, encoded = [], [], []
+    for start, stop in _column_ranges(cleaner.X):
+        cleaned, encoder, range_features = cleaner.clean(
+            column_range(cleaner.X, start, stop), start, stop
+        )
+        ranges.append((start, stop, encoder))
+        features += range_features
+        if encoder.selected_columns():
+            encoded.append((start, stop, cleaned))
+    return ranges, FeatureSchema(features=features), encoded
+
+
+def _clean_ranges(
+    cleaner: _RangeCleaner, table: np.ndarray, *, release: bool
+) -> tuple[list[tuple[int, int, OrderPreservingColumnTransformer]], FeatureSchema]:
+    """Clean the fit input, a frame, into `table` one range of columns at a time.
+
+    `release` is for a frame that the caller gave up. Then the order is:
+
+    1. If `_StreamedBlock.of` accepts the largest block, clean its ranges. Copy the
+       block into `table` a slice of rows at a time, and release each slice after
+       its copy.
+    2. Clean the ranges of the other blocks, smallest block first.
+
+    A block is deleted from the frame once its last range is cleaned, which frees
+    its memory.
+
+    Returns:
+        The fitted encoder of each range and the schema.
+    """
+    X = cleaner.X
+    streamed = _StreamedBlock.of(X) if release else None
+    # The streamed block's columns get ranges of their own.
+    order = list(
+        _column_ranges(X, apart=None if streamed is None else streamed.positions)
+    )
+    if release:
+        order.sort(key=_largest_block_of(X))
+        # Label the columns by position. These labels do not change when columns are
+        # deleted.
+        X.columns = pd.RangeIndex(X.shape[1])
+        blocks = [block.mgr_locs.as_array for block in X._mgr.blocks]
+        block_of = np.empty(X.shape[1], dtype=np.intp)
+        for number, positions in enumerate(blocks):
+            block_of[positions] = number
+        left = np.array([len(positions) for positions in blocks])
+    by_range: dict[int, tuple[int, OrderPreservingColumnTransformer, list]] = {}
+
+    def clean(start: int, stop: int) -> tuple[np.ndarray, bool]:
+        part = X[list(range(start, stop))] if release else column_range(X, start, stop)
+        cleaned, encoder, features = cleaner.clean(part, start, stop)
+        by_range[start] = (stop, encoder, features)
+        return cleaned, bool(encoder.selected_columns())
+
+    if streamed is not None:
+        order = _stream(streamed, order, clean, table, X)
+    for start, stop in order:
+        table[:, start:stop], _ = clean(start, stop)
+        if release:
+            np.subtract.at(left, block_of[start:stop], 1)
+            for number in np.unique(block_of[start:stop]):
+                if left[number] == 0:
+                    _delete_columns(X, blocks[number])
+    ranges = sorted(by_range.items())
+    return (
+        [(start, stop, encoder) for start, (stop, encoder, _) in ranges],
+        FeatureSchema(features=[f for _, (_, _, fs) in ranges for f in fs]),
+    )
+
+
+def _stream(
+    streamed: _StreamedBlock,
+    order: list[tuple[int, int]],
+    clean: Callable[[int, int], tuple[np.ndarray, bool]],
+    table: np.ndarray,
+    X: pd.DataFrame,
+) -> list[tuple[int, int]]:
+    """Clean the ranges of `streamed`, copy it into `table` and delete it from `X`.
+
+    The ranges are cleaned before any write to `table`. A write to a range of
+    columns touches every page of `table`, so the system then holds the whole table
+    in memory. Only the ranges that encode a column are written again, over the copy.
+
+    Returns:
+        The ranges of `order` that are not in `streamed`.
+    """
+    encoded = []
+    for start, stop in [r for r in order if streamed.holds(*r)]:
+        cleaned, encodes = clean(start, stop)
+        if encodes:
+            encoded.append((start, stop, cleaned))
+    streamed.copy_into(table)
+    for start, stop, cleaned in encoded:
+        table[:, start:stop] = cleaned
+    _delete_columns(X, streamed.positions)
+    return [r for r in order if not streamed.holds(*r)]
+
+
+def _delete_columns(X: pd.DataFrame, labels: np.ndarray) -> None:
+    """Delete the columns `labels` from `X` in one call.
+
+    Deleting part of a block splits it into one block per column, and each later
+    delete then scans every block. Deleting whole blocks leaves the others as they
+    are.
+    """
+    positions = X.columns.get_indexer(labels)
+    # -1 marks a missing label, which `idelete` would take as the last column.
+    if (positions < 0).any():
+        raise RuntimeError(f"Columns {labels} are not all in the frame.")
+    delete_columns(X, positions)
+
+
+def _largest_block_of(X: pd.DataFrame) -> Callable[[tuple[int, int]], int]:
+    """A sort key: for a range of columns of `X`, the width of the largest block that
+    holds one of its columns.
+    """
+    sizes = np.zeros(X.shape[1], dtype=np.intp)
+    for block in X._mgr.blocks:
+        positions = block.mgr_locs.as_array
+        sizes[positions] = len(positions)
+    return lambda columns: int(sizes[columns[0] : columns[1]].max())
+
+
+def clean_predict_input(
+    estimator: TabPFNClassifier | TabPFNRegressor, X: XType
+) -> np.ndarray:
+    """Validate and clean predict input the way `validate_and_clean_fit_input` did
+    the fit input.
+    """
+    cat_indices = estimator.inferred_feature_schema_.indices_for(
+        FeatureModality.CATEGORICAL
+    )
+    encoder = getattr(estimator, "ordinal_encoder_", None)
+    passthrough_inf = estimator.get_inference_config().PASSTHROUGH_INF
+    validate = functools.partial(
+        ensure_compatible_predict_input_sklearn,
+        estimator=estimator,
+        check_finite=_whole_table_checks_finite(X),
+    )
+    if isinstance(encoder, ColumnRangeEncoders):
+        return encoder.transform(
+            X,
+            cat_indices=cat_indices,
+            passthrough_inf=passthrough_inf,
+            validate=validate,
+            # Each range adds a fixed cost to validation, so an input whose converted
+            # copy fits in one range validates its ranges together.
+            validate_runs=_converted_bytes(X) <= _RANGE_BYTES,
+        )
+    return clean_data_transform(
+        X,
+        cat_indices=cat_indices,
+        ord_encoder=encoder,
+        passthrough_inf=passthrough_inf,
+        validate=validate,
+    )
+
+
+_RANGE_BYTES = 1 << 30
+"""Maximum temporary bytes that one range of columns uses while it is validated and
+cleaned. Wider ranges use more memory. Narrower ranges repeat the per-range validation
+and encoder fit more often."""
+
+_NUMERIC_CELL_BYTES = 32
+"""Bytes that one numeric cell can use while its range is cleaned. This allows for a
+few copies, the widest of them float64."""
+
+_OBJECT_CELL_BYTES = 256
+"""Bytes that one non-numeric cell can use while its range is cleaned. Such a cell
+goes through Python objects and a few frames."""
+
+
+def _cleans_by_column_ranges(X: XType, dtype: np.dtype) -> bool:
+    """Whether to validate and clean the fit input one range of columns at a time.
+
+    This is the case when reading the input whole would make a converted copy of all
+    of it:
+
+    - a frame with more than one block, unless all are float32, or with one
+      non-numeric block;
+    - a numeric frame or array whose dtype is not float32, for a float32 table.
+
+    Other numeric frames and arrays are read without a copy. A frame of float32
+    blocks is read into one float32 copy, which cleaning keeps as the table. An input
+    with no columns goes to the whole-table validation, which refuses it. An input
+    whose converted copy fits in one range is read whole.
+    """
+    if _converted_bytes(X) <= _RANGE_BYTES:
+        # Each range adds a fixed cost to validation and cleaning. This also sends
+        # an input with no columns, and anything not a 2-D frame or array, to the
+        # whole-table validation.
+        return False
+    if isinstance(X, pd.DataFrame):
+        # `.values` is the pandas Block array accessor here, not a Series/DataFrame.
+        arrays = [block.values for block in X._mgr.blocks]  # noqa: PD011
+        if len(arrays) != 1:
+            return not all(
+                isinstance(values, np.ndarray) and values.dtype == np.float32
+                for values in arrays
+            )
+        values = arrays[0]
+        if not isinstance(values, np.ndarray) or values.dtype.kind not in "biuf":
+            return True
+        return dtype == np.float32 and values.dtype != np.float32
+    return dtype == np.float32 and X.dtype.kind in "biuf" and X.dtype != np.float32
+
+
+def _whole_table_checks_finite(X: XType) -> bool:
+    """Whether the whole-table validation refuses infinities in `X`, so validation
+    by ranges must refuse them too.
+
+    It reads a frame as one array, and `check_array` refuses infinities only in a
+    numeric array, not in an array of objects.
+    """
+    return not isinstance(X, pd.DataFrame) or _interleaved_dtype(X).kind != "O"
+
+
+def _interleaved_dtype(X: pd.DataFrame) -> np.dtype:
+    """The dtype of the one array that `check_array` makes from all columns of `X`."""
+    return coerce_nullable_dtypes_to_numpy(X.iloc[:0]).to_numpy().dtype
+
+
+def _numeric_columns(X: pd.DataFrame | np.ndarray) -> list[bool]:
+    """Whether each of `X`'s columns is numeric."""
+    if isinstance(X, pd.DataFrame):
+        return [getattr(dtype, "kind", "O") in "biuf" for dtype in X.dtypes]
+    return [True] * X.shape[1]
+
+
+def _converted_bytes(X: XType) -> int:
+    """The bytes that reading all of `X` at once can use, as `_column_ranges` counts."""
+    if not isinstance(X, (pd.DataFrame, np.ndarray)) or X.ndim != 2:
+        return 0
+    numeric = sum(_numeric_columns(X))
+    cell_bytes = numeric * _NUMERIC_CELL_BYTES
+    cell_bytes += (X.shape[1] - numeric) * _OBJECT_CELL_BYTES
+    return X.shape[0] * cell_bytes
+
+
+def _narrows_in_place(X: np.ndarray, X_given: XType, dtype: np.dtype) -> bool:
+    """Whether the float32 table may be `X`, a numeric array cleaned by ranges, cast
+    in its own memory.
+
+    This needs a C-ordered `X` with at least four bytes per value, which
+    `may_overwrite_fit_input` lets the fit write into.
+    """
+    return (
+        dtype == np.float32
+        and X.dtype.itemsize >= 4
+        and X.flags.c_contiguous
+        and may_overwrite_fit_input(X, X_given)
+    )
+
+
+def _column_ranges(
+    X: pd.DataFrame | np.ndarray, *, apart: np.ndarray | None = None
+) -> Iterator[tuple[int, int]]:
+    """`(start, stop)` ranges that cover the columns of `X`.
+
+    Each range is all numeric or all non-numeric, and as wide as `_RANGE_BYTES` allows.
+    No range mixes columns in `apart` with columns not in `apart`.
+    """
+    n_rows, n_columns = X.shape
+    numerics = _numeric_columns(X)
+    in_apart = np.zeros(n_columns, dtype=bool)
+    if apart is not None:
+        in_apart[apart] = True
+    kind = list(zip(numerics, in_apart.tolist(), strict=True))
+    start = 0
+    while start < n_columns:
+        numeric = kind[start][0]
+        cell_bytes = _NUMERIC_CELL_BYTES if numeric else _OBJECT_CELL_BYTES
+        width = max(1, _RANGE_BYTES // max(1, n_rows * cell_bytes))
+        stop = start + 1
+        while stop < n_columns and stop - start < width and kind[stop] == kind[start]:
+            stop += 1
+        yield start, stop
+        start = stop
+
+
+@dataclasses.dataclass
+class _StreamedBlock:
+    """The largest block of a given-up frame, copied into the table a slice of rows at
+    a time.
+
+    Each slice is released after its copy, so the block and the whole table are never
+    in memory together.
+    """
+
+    rows: np.ndarray
+    """The block's values, `(rows, columns)`, C-ordered."""
+    positions: np.ndarray
+    """The position of each of its columns in the frame and in the table."""
+
+    @classmethod
+    def of(cls, X: pd.DataFrame) -> _StreamedBlock | None:
+        """The largest block of `X`, if it is numeric and row-major, and its memory
+        may be released.
+        """
+        block = max(X._mgr.blocks, key=lambda b: len(b.mgr_locs))
+        # `.values` is the pandas Block array accessor here, not a Series/DataFrame.
+        values = block.values  # noqa: PD011
+        if (
+            not isinstance(values, np.ndarray)
+            or values.dtype.kind not in "biuf"
+            or not values.T.flags.c_contiguous
+            or not may_write_fit_memory(values)
+        ):
+            return None
+        # Mark before any page is released, so that a later fit on this memory is
+        # refused.
+        mark_fit_memory(values, overwritten=True)
+        return cls(values.T, block.mgr_locs.as_array)
+
+    def holds(self, start: int, stop: int) -> bool:
+        """Whether the columns `start:stop` are this block's."""
+        return bool(np.isin(np.arange(start, stop), self.positions).all())
+
+    def copy_into(self, table: np.ndarray) -> None:
+        """Copy the block into `table`, and release each slice of rows once copied."""
+        # Copying into a slice of columns is much faster than into an index array.
+        columns: slice | np.ndarray = (
+            slice(int(self.positions[0]), int(self.positions[-1]) + 1)
+            if bool((np.diff(self.positions) == 1).all())
+            else self.positions
+        )
+        step = max(1, _STREAM_BLOCK_BYTES // max(1, self.rows.strides[0]))
+        for start in range(0, len(self.rows), step):
+            stop = min(start + step, len(self.rows))
+            table[start:stop, columns] = self.rows[start:stop]
+            release_rows(self.rows, start, stop)
+
+
+_STREAM_BLOCK_BYTES = 1 << 28
+"""Bytes of the slice of rows of a streamed block that is copied into the table at a
+time. Each slice is released after its copy. Larger slices keep more memory in use
+next to the table. Smaller slices pay the per-copy overhead more often."""
+
+
 def reject_categoricals_for_differentiable_input(
     categorical_features_indices: Sequence[int] | None,
 ) -> None:
@@ -501,6 +1305,64 @@ def reject_categoricals_for_differentiable_input(
         raise ValueError(
             "Categorical features are not supported for differentiable input."
         )
+
+
+def validate_additional_model_input(
+    models: Sequence[Architecture], tuning_config: object | None
+) -> None:
+    """Raise unless `fit` can pass `additional_model_input` to every model."""
+    if any("additional_input" not in signature(m.forward).parameters for m in models):
+        raise TabPFNValidationError(
+            "This model does not support `additional_model_input`: its "
+            "architecture takes no `additional_input`."
+        )
+    if tuning_config is not None:
+        raise TabPFNValidationError(
+            "`additional_model_input` cannot be combined with `tuning_config`: "
+            "tuning refits on row subsets, and the input is passed unchanged. "
+            "Set `tuning_config=None`."
+        )
+
+
+GROUPED_PRESET: dict[str, Any] = {
+    "APPEND_GROUP_AGGREGATES": True,
+    "POOL_GROUP_PREDICTIONS": "mean",
+}
+"""The `"grouped"` preset of both estimators."""
+
+
+def resolve_presets(
+    presets: str | Sequence[str],
+    user_config: dict | InferenceConfig | None,
+    registry: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """The `inference_config` values of the presets, without the keys `user_config`
+    names.
+
+    Raises:
+        TabPFNValidationError: If a preset is unknown, or two presets set one key to
+            different values.
+    """
+    if not isinstance(user_config, dict | None):
+        raise TabPFNValidationError(
+            "`presets` needs `inference_config` as a dict or None."
+        )
+    values: dict[str, Any] = {}
+    setter: dict[str, str] = {}
+    for name in [presets] if isinstance(presets, str) else presets:
+        if name not in registry:
+            raise TabPFNValidationError(
+                f"Unknown preset {name!r}. Choose from {sorted(registry)}."
+            )
+        for key, value in registry[name].items():
+            if key in values and values[key] != value:
+                raise TabPFNValidationError(
+                    f"The presets {setter[key]!r} and {name!r} cannot be combined: "
+                    f"they set {key} to {values[key]!r} and {value!r}."
+                )
+            values[key] = value
+            setter[key] = name
+    return {k: v for k, v in values.items() if k not in (user_config or {})}
 
 
 def initialize_model_variables_helper(
@@ -530,6 +1392,7 @@ def initialize_model_variables_helper(
             which=model_type,
             softmax_temperature_override=overrides["SOFTMAX_TEMPERATURE"],
             n_estimators_override=overrides["N_ESTIMATORS"],
+            average_before_softmax_override=overrides["AVERAGE_BEFORE_SOFTMAX"],
             devices=devices,
             force_inference_dtype=forced_inference_dtype,
         )
@@ -544,12 +1407,17 @@ def initialize_model_variables_helper(
     inference_config = inference_config.override_with_user_input_and_resolve_auto(
         user_config=user_config,
     )
-    # Only the `softmax_temperature` argument still has to be applied here; an
-    # override that came from `user_config` was applied by the call above, and the two
-    # cannot both be given.
+    # Only the `softmax_temperature` and `average_before_softmax` arguments still have
+    # to be applied here; an override that came from `user_config` was applied by the
+    # call above, and the two cannot both be given.
     if overrides["SOFTMAX_TEMPERATURE"] is not None:
         inference_config = dataclasses.replace(
             inference_config, SOFTMAX_TEMPERATURE=overrides["SOFTMAX_TEMPERATURE"]
+        )
+    if overrides["AVERAGE_BEFORE_SOFTMAX"] is not None:
+        inference_config = dataclasses.replace(
+            inference_config,
+            AVERAGE_BEFORE_SOFTMAX=overrides["AVERAGE_BEFORE_SOFTMAX"],
         )
 
     # An `n_estimators` argument is deliberately *not* written back into the config.
@@ -561,6 +1429,7 @@ def initialize_model_variables_helper(
 
     calling_instance.inference_config_ = inference_config
     calling_instance.softmax_temperature_ = inference_config.SOFTMAX_TEMPERATURE
+    calling_instance.average_before_softmax_ = inference_config.AVERAGE_BEFORE_SOFTMAX
 
     return byte_size
 
@@ -623,6 +1492,21 @@ def resolved_n_estimators(
     if estimator.n_estimators != "auto":
         return estimator.n_estimators
     return estimator.inference_config_.N_ESTIMATORS
+
+
+def resolved_average_before_softmax(
+    estimator: TabPFNClassifier | TabPFNRegressor,
+) -> bool:
+    """Whether `estimator` averages the estimators' logits before the softmax.
+
+    Reads the value resolved by `initialize_model_variables_helper`, falling back to
+    the unresolved argument for estimators that were never initialized or were pickled
+    before that resolution existed, where `"auto"` means averaging probabilities.
+    """
+    value = getattr(
+        estimator, "average_before_softmax_", estimator.average_before_softmax
+    )
+    return False if value == "auto" else bool(value)
 
 
 def resolved_softmax_temperature(
@@ -724,18 +1608,8 @@ def get_embeddings(
     task_type = "regression" if isinstance(model, TabPFNRegressor) else "multiclass"
 
     check_input_shape_matches(X, estimator=model)
-    X = model.group_encoder_.transform(X)
-    X = model.date_transformer_.transform(X)
-    X = model.text_transformer_.transform(X)
-    X = ensure_compatible_predict_input_sklearn(X, model)
-    X = clean_data_transform(
-        X,
-        cat_indices=model.inferred_feature_schema_.indices_for(
-            FeatureModality.CATEGORICAL
-        ),
-        ord_encoder=getattr(model, "ordinal_encoder_", None),
-        passthrough_inf=model.get_inference_config().PASSTHROUGH_INF,
-    )
+    X, _ = transform_columns(model, X)
+    X = clean_predict_input(model, X)
 
     embeddings: list[np.ndarray] = []
 
@@ -753,3 +1627,141 @@ def get_embeddings(
         embeddings.append(embed.squeeze().cpu().numpy())
 
     return np.array(embeddings)
+
+
+def _check_attention_readout_supported(
+    model: TabPFNClassifier | TabPFNRegressor,
+    layer: AttentionReadout,
+    is_regressor: bool,  # noqa: FBT001
+) -> None:
+    """Raise unless the fitted model's engine and every model support `layer`."""
+    if layer == "decoder" and is_regressor:
+        raise TabPFNValidationError(
+            "The regressor has no attention decoder; its output head is a linear "
+            "layer. Use layer='last_icl' to read out the last attention layer."
+        )
+    if layer not in ("decoder", "last_icl"):
+        raise TabPFNValidationError(
+            f"Unknown attention readout layer {layer!r}; expected 'decoder' or "
+            "'last_icl'."
+        )
+    executor = model.executor_
+    if not isinstance(
+        executor,
+        (
+            InferenceEngineOnDemand,
+            InferenceEngineCachePreprocessing,
+            InferenceEngineExplicitKVCache,
+        ),
+    ):
+        raise TabPFNValidationError(
+            "get_attention_readout needs a model fitted with `fit`; models fitted "
+            "with `fit_from_preprocessed` are not supported."
+        )
+    for cache in executor.model_caches:
+        architecture = cache.get_any()
+        if layer not in architecture.supported_attention_readouts:
+            raise TabPFNValidationError(
+                f"The {type(architecture).__name__} architecture does not support "
+                f"the {layer!r} attention readout. It is available for TabPFN v3 "
+                "and v3.5 checkpoints."
+            )
+
+
+def get_attention_readout(
+    model: TabPFNClassifier | TabPFNRegressor,
+    X: XType,
+    layer: AttentionReadout,
+    *,
+    average_over_estimators: bool = True,
+) -> np.ndarray:
+    """Read out the attention each test row pays to the training rows.
+
+    TabPFN predicts a test row by attending to the training rows. This returns
+    those attention weights for one attention layer, averaged over its heads.
+
+    Args:
+        model: A fitted TabPFNClassifier or TabPFNRegressor with a TabPFN v3 or
+            v3.5 checkpoint.
+        X: The test rows.
+        layer: Which attention to read out.
+            - ``"decoder"`` (classification only): the decoder head. The
+              prediction is the average of the training labels weighted by
+              these weights, so summing a test row's weights per training label
+              gives its class vote. With ``softmax_temperature=1.0`` and
+              ``balance_probabilities=False`` the ensemble average of the vote
+              is ``predict_proba``, up to the head's log clamping.
+            - ``"last_icl"``: the last in-context-learning attention layer, for
+              both tasks. Its output still passes through an MLP and the output
+              head, so these weights show which training rows a test row looked
+              at last, not how much each one moves the prediction.
+        average_over_estimators: If True, average the weights over the ensemble
+            members. If False, keep one matrix per member.
+
+    Returns:
+        Shape ``(n_test, n_train)`` when ``average_over_estimators`` is True,
+        else ``(n_estimators, n_test, n_train)``. Column ``j`` is the training
+        row at position ``j`` of the data passed to ``fit``. Each member's
+        weights are non-negative and sum to 1 over the training rows. Rows a
+        member did not see, because of row subsampling, get weight 0 for that
+        member. The array has ``n_estimators * n_test * n_train`` float32 values
+        before averaging, so predict on few test rows when the context is large.
+
+    Raises:
+        TabPFNValidationError: If the model or ``layer`` does not support the
+            readout, the model was fitted with ``fit_from_preprocessed``, or a
+            regressor was fitted on a constant target.
+    """
+    check_is_fitted(model)
+    # Avoid circular imports
+    from tabpfn.regressor import TabPFNRegressor  # noqa: PLC0415
+
+    is_regressor = isinstance(model, TabPFNRegressor)
+    if is_regressor and getattr(model, "is_constant_target_", False):
+        # A constant-target fit skips the model, so there is no attention to read.
+        # Any executor left from an earlier fit belongs to other training data.
+        raise TabPFNValidationError(
+            "get_attention_readout is not available for a regressor fitted on a "
+            "constant target: the model is not run, it predicts the constant."
+        )
+    _check_attention_readout_supported(model, layer, is_regressor)
+    executor = model.executor_
+
+    check_input_shape_matches(X, estimator=model)
+    X, _ = transform_columns(model, X)
+    X = clean_predict_input(model, X)
+
+    n_train = model.n_train_samples_
+    member_rows = model.ensemble_preprocessor_.subsample_row_indices
+    weights: list[np.ndarray] = []
+    # The readout is an argument of this call's forward passes, not a flag on the
+    # shared model, so concurrent calls on the same estimator do not interfere.
+    for member, (output, _) in enumerate(
+        executor.iter_outputs(
+            X,
+            autocast=model.use_autocast_,
+            task_type="regression" if is_regressor else "multiclass",
+            only_return_standard_out=False,
+            attention_readout=layer,
+        )
+    ):
+        output_dict = typing.cast("dict[str, torch.Tensor]", output)
+        member_weights = (
+            output_dict["attention_readout"].squeeze(1).float().cpu().numpy()
+        )
+        rows = None if member_rows is None else member_rows[member]
+        n_member_rows = n_train if rows is None else len(rows)
+        if member_weights.shape[1] != n_member_rows:
+            raise RuntimeError(
+                f"Ensemble member {member} attended to "
+                f"{member_weights.shape[1]} training rows, expected "
+                f"{n_member_rows}; cannot map its weights to the training rows."
+            )
+        if rows is not None:
+            full = np.zeros((member_weights.shape[0], n_train), np.float32)
+            np.add.at(full, (slice(None), rows), member_weights)
+            member_weights = full
+        weights.append(member_weights)
+
+    stacked = np.stack(weights)
+    return stacked.mean(axis=0) if average_over_estimators else stacked

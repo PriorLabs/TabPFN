@@ -17,6 +17,17 @@ from tabpfn.constants import ModelVersion
 from tabpfn.settings import settings
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Skip `cpu_only` tests in runs that exclude the CPU, such as the GPU job."""
+    excluded = {d.strip() for d in os.getenv("TABPFN_EXCLUDE_DEVICES", "").split(",")}
+    if "cpu" not in excluded:
+        return
+    skip = pytest.mark.skip(reason="CPU-only test in a run that excludes the CPU")
+    for item in items:
+        if item.get_closest_marker("cpu_only"):
+            item.add_marker(skip)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def default_to_fast_model() -> None:
     """Run tests that do not pin a version on the fast TabPFN-3.5 checkpoint.
@@ -29,20 +40,6 @@ def default_to_fast_model() -> None:
     """
     if "TABPFN_MODEL_VERSION" not in os.environ:
         settings.tabpfn.model_version = ModelVersion.V3_5_FAST
-
-
-@pytest.fixture(autouse=True, scope="session")
-def freeze_import_time_objects() -> None:
-    """Move everything alive after collection out of the garbage collector's reach.
-
-    ``release_mps_memory`` runs a full ``gc.collect()`` after every test. By the
-    time the first test runs, tabpfn, torch and sklearn have put a few hundred
-    thousand long-lived objects on the collector's lists, and scanning them on
-    every test adds up to minutes on the macOS CI runners. Freezing them once
-    makes each later collection scan only the objects that tests created.
-    """
-    gc.collect()
-    gc.freeze()
 
 
 @pytest.fixture(autouse=True, scope="function")  # noqa: PT003
@@ -62,8 +59,23 @@ def release_mps_memory() -> Generator[None]:
     tests until the ~3.3 GiB MPS limit is hit and unrelated tests OOM.
     gc.collect() first so tensors kept alive by reference cycles (e.g.
     unittest.mock call records) are actually freed before emptying the cache.
+    Then freeze what survived, so each collection only scans the objects the
+    last test created.
     """
     yield
     if torch.backends.mps.is_available():
         gc.collect()
+        gc.freeze()
         torch.mps.empty_cache()
+
+
+@pytest.fixture
+def collect_garbage() -> Generator[None]:
+    """Free each test's reference cycles before the next test starts.
+
+    Without this, a fine-tuned model and its optimizer state (1-2 GB) stay in
+    cycles until the collector happens to run, and the backlog grows to ~10 GB,
+    enough for two pytest-xdist workers to exhaust a 16 GB CI runner.
+    """
+    yield
+    gc.collect()

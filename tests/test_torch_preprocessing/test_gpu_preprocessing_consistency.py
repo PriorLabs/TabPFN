@@ -26,6 +26,7 @@ from tabpfn.preprocessing.datamodel import (
     FeatureSchema,
 )
 from tabpfn.preprocessing.pipeline_factory import create_preprocessing_pipeline
+from tabpfn.preprocessing.pipeline_interface import PreprocessingPipeline
 from tabpfn.preprocessing.torch.factory import create_gpu_preprocessing_pipeline
 from tabpfn.preprocessing.torch.gpu_preprocessing_metadata import (
     compute_effective_n_quantiles,
@@ -72,6 +73,7 @@ def _make_config(
         feature_shift_decoder=feature_shift_decoder,
         outlier_removal_std=outlier_removal_std,
         _model_index=0,
+        estimator_id=0,
         passthrough_inf=passthrough_inf,
     )
 
@@ -386,6 +388,7 @@ class TestPipelineConsistency:
         append_original=True,
         max_features_per_estimator=680,
     )
+    ROBUST_NUMERIC = PreprocessorConfig("robust", categorical_name="numeric")
     # v2.5 classifier configs (non-quantile)
     V25_SQUASHING_SVD = PreprocessorConfig(
         name="squashing_scaler_default",
@@ -439,6 +442,7 @@ class TestPipelineConsistency:
             QUANTILE_NORM_COARSE_APPEND_ORIGINAL,
             V2_SAFEPOWER_ONEHOT,
             SAFEPOWER_NUMERIC_APPEND_ORIGINAL,
+            ROBUST_NUMERIC,
             pytest.param(V26_QUANTILE_SVD, marks=_SKIP_IF_GPU_CPU_SVD_NOT_CONSISTENT),
             pytest.param(V25_SQUASHING_SVD, marks=_SKIP_IF_GPU_CPU_SVD_NOT_CONSISTENT),
             V25_SQUASHING_NO_SVD,
@@ -453,6 +457,7 @@ class TestPipelineConsistency:
             "quantile_norm_coarse_append_original",
             "v2_safepower_onehot",
             "safepower_numeric_append_original",
+            "robust_numeric",
             "v26_quantile_svd",
             "v25_squashing_svd",
             "v25_squashing_no_svd",
@@ -693,7 +698,8 @@ class TestGpuPipelineInfPassthrough:
     """
 
     @pytest.mark.parametrize(
-        "preset", ["quantile_uni_coarse", "squashing_scaler_default", "safepower"]
+        "preset",
+        ["quantile_uni_coarse", "squashing_scaler_default", "safepower", "robust"],
     )
     @pytest.mark.parametrize("global_transformer_name", [None, "svd"])
     def test_infinities_survive_cpu_plus_gpu_pipeline(
@@ -740,3 +746,33 @@ class TestGpuPipelineInfPassthrough:
         X_out, _ = _run_cpu_plus_gpu(X, schema, config, seed=0)
 
         assert not np.isinf(X_out).any()
+
+
+@pytest.mark.parametrize("name", ["none", "quantile_uni_coarse"])
+@pytest.mark.parametrize("categorical_name", ["ordinal", "onehot", "numeric"])
+def test__create_preprocessing_pipeline__no_cpu_arithmetic__float32_copy_matches(
+    sample_data: _DataWithSchema,
+    name: str,
+    categorical_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    X, schema = sample_data
+    X = X.astype(np.float32)
+    config = _make_config(
+        PreprocessorConfig(name, categorical_name=categorical_name),
+        fingerprint=False,
+    )
+
+    def run(*, keep_float32: bool) -> npt.NDArray[np.float32]:
+        pipe = create_preprocessing_pipeline(
+            config, random_state=0, enable_gpu_preprocessing=True
+        )
+        assert pipe.keep_float32
+        if not keep_float32:
+            monkeypatch.setattr(
+                PreprocessingPipeline, "keep_float32", property(lambda _: False)
+            )
+        return pipe.fit_transform(X.copy(), schema).X.astype(np.float32)
+
+    kept = run(keep_float32=True)
+    np.testing.assert_array_equal(kept, run(keep_float32=False))

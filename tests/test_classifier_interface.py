@@ -7,11 +7,12 @@ import itertools
 import os
 from collections.abc import Callable
 from itertools import product
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 import pytest
+import sklearn.base
 import sklearn.datasets
 import torch
 from sklearn import config_context
@@ -699,6 +700,12 @@ def test_sklearn_compatible_estimator(
     if any(device.type == "mps" for device in _auto_devices):
         pytest.skip("MPS does not support float64, which is required for this check.")
 
+    if "sample_weight" in check.func.__name__:  # type: ignore
+        pytest.skip(
+            "The default checkpoint takes no `sample_weight`, so `fit` raises; "
+            "see tests/test_row_weights.py."
+        )
+
     if (
         check.func.__name__ == "check_classifiers_train"  # type: ignore
         and _auto_devices[0].type == "cpu"
@@ -851,6 +858,7 @@ class ModelWrapper(nn.Module):
         )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.filterwarnings("ignore::torch.jit.TracerWarning")
 def test_onnx_exportable_cpu(X_y: tuple[np.ndarray, np.ndarray]) -> None:
     if os.name == "nt":
@@ -1144,6 +1152,7 @@ def test__TabPFNClassifier__few_features__works(n_features: int) -> None:
     assert accuracy > 0.3, f"Accuracy too low with {n_features} features: {accuracy}"
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     (
         "eval_metric",
@@ -1422,6 +1431,47 @@ def test__fit_with_roc_auc_metric_with_temperature_calibration__warns() -> None:
         match=r".*temperature calibration.*ROC AUC is independent of this tuning.*",
     ):
         clf.fit(X, y)
+
+
+def _grouped_preset_classifier(**kwargs: Any) -> TabPFNClassifier:
+    return TabPFNClassifier(
+        n_estimators=1,
+        device="cpu",
+        group_col="g",
+        model_path=_create_dummy_classifier_model_specs(),
+        **kwargs,
+    )
+
+
+def test__fit__grouped_preset__appends_aggregates_and_pools_predictions() -> None:
+    rng = np.random.default_rng(0)
+    groups = np.repeat(np.arange(10), 4)
+    X = pd.DataFrame({"num": rng.normal(size=40), "g": groups})
+    y = groups % 2
+
+    classifier = _grouped_preset_classifier(presets="grouped").fit(X, y)
+
+    assert classifier.inference_config_.APPEND_GROUP_AGGREGATES is True
+    assert classifier.inference_config_.POOL_GROUP_PREDICTIONS == "mean"
+    assert "num_mean" in classifier.group_aggregator_.names_
+    assert classifier.group_aggregator_.pool_ is True
+    assert classifier.get_params()["inference_config"] is None
+    assert sklearn.base.clone(classifier).presets == "grouped"
+
+    # A key of `inference_config` wins over the preset.
+    classifier = _grouped_preset_classifier(
+        presets="grouped", inference_config={"POOL_GROUP_PREDICTIONS": None}
+    ).fit(X, y)
+    assert classifier.inference_config_.APPEND_GROUP_AGGREGATES is True
+    assert classifier.group_aggregator_.pool_ is False
+
+
+def test__fit__unknown_preset__raises() -> None:
+    X = pd.DataFrame({"num": np.arange(8.0), "g": np.repeat(np.arange(4), 2)})
+    classifier = _grouped_preset_classifier(presets="zero_inflated")
+
+    with pytest.raises(ValueError, match="Unknown preset 'zero_inflated'"):
+        classifier.fit(X, np.arange(8) % 2)
 
 
 def _create_dummy_classifier_model_specs(
@@ -1750,6 +1800,7 @@ def test__predict_proba_batched__rejects_float64_precision() -> None:
         clf.predict_proba_batched([X, X], [y, y], [X[:3], X[:3]])
 
 
+@pytest.mark.cpu_only
 def test__predict_proba_batched__does_not_mutate_estimator() -> None:
     """predict_proba_batched runs on an internal clone, leaving self untouched."""
 

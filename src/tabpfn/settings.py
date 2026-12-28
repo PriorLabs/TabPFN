@@ -69,6 +69,16 @@ class TabPFNSettings(BaseSettings):
         "are chunked. Performance is close to optimal at the default of 32768. "
         "Set to 0 to disable chunking.",
     )
+    max_regressor_predict_rows: int = Field(
+        default=65536,
+        ge=0,
+        description="Maximum number of test rows TabPFNRegressor.predict decodes at "
+        "once during cached ('fit_with_cache') inference. Larger test sets are "
+        "predicted block by block, so the per-row bucket distributions "
+        "([rows, n_buckets]) never exist for all test rows at the same time. "
+        "Results are unchanged up to floating-point noise. Not used for "
+        "output_type='full', which returns the distributions. Set to 0 to disable.",
+    )
     max_batched_estimator_rows: int | None = Field(
         default=None,
         ge=0,
@@ -87,6 +97,14 @@ class TabPFNSettings(BaseSettings):
         "many run as one forward pass. Applies together with the row budget. Unset, "
         "each architecture applies its own default. Set to 0 to run every estimator "
         "in its own forward pass and its own cache.",
+    )
+    host_model_input_min_bytes: int = Field(
+        default=16 << 30,
+        ge=0,
+        description="Model inputs of at least this many bytes stay in host memory "
+        "instead of on the inference device, for a model that reads its input from "
+        "there. Lower it when the device has little memory or shares it. Set to 0 to "
+        "keep every input of such a model in host memory.",
     )
 
     def model_post_init(self, _: Any) -> None:

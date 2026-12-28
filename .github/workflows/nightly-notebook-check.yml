@@ -7,21 +7,29 @@ name: Nightly notebook install check
 # Runs daily on a cron and on manual dispatch. Failures open or comment
 # on a tracking issue rather than emailing — scheduled-run failures
 # don't notify by default.
+#
+# SECURITY: Do not add secrets, grant write permissions, or enable `setup-uv` caching
+# for the `check` job in this workflow. This is because
+# `tests/test_notebook_installs.py` deliberately bypasses
+# `[tool.uv] exclude-newer = "7 days"` by setting `UV_NO_CONFIG=1` in order to check
+# that the notebook as run by a user will work. This reduces our protection to
+# supply-chain attacks, hence the extra precautions.
 
 on:
   schedule:
     - cron: 17 7 * * *   # 07:17 UTC daily; off-peak for PyPI
   workflow_dispatch:
 
-permissions:
-  contents: read
-  issues: write
+permissions: {}
 
 jobs:
   check:
     name: Verify notebooks resolve latest tabpfn (Py ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      # Do not assign write (or other permissions) to this job. See note at top of file.
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +37,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -38,8 +48,9 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@eac588ad8def6316056a12d4907a9d4d84ff7a3b # v7.3.0
         with:
-          enable-cache: true
-          cache-dependency-glob: examples/notebooks/*.ipynb
+          # Keep cache disabled to avoid this less-secure job potentially poisoning the
+          # cache of other jobs (see top of file).
+          enable-cache: false
 
       - name: Install pytest
         run: uv pip install --system pytest
@@ -57,31 +68,85 @@ jobs:
         run: |
           set -o pipefail
           pytest --noconftest tests/test_notebook_installs.py -v 2>&1 \
-            | tee pytest_output.txt
+            | tee "pytest-output-${{ matrix.python-version }}.txt"
 
-      - name: Open or update tracking issue on failure
+      - name: Ensure failure log exists
         if: failure()
+        run: |
+          if [ ! -f "pytest-output-${{ matrix.python-version }}.txt" ]; then
+            echo "(check job failed before pytest ran; see logs)" \
+              > "pytest-output-${{ matrix.python-version }}.txt"
+          fi
+
+      - name: Upload pytest output on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-output-${{ github.run_attempt }}-${{ matrix.python-version }}
+          path: pytest-output-${{ matrix.python-version }}.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report-failure:
+    name: Open or update tracking issue on failure
+    needs: check
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+
+    steps:
+      - name: Download failure logs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pytest-output-${{ github.run_attempt }}-*
+          path: failure-logs
+          merge-multiple: true
+
+      - name: Open or update tracking issue
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
         with:
           script: |
-            // Multiple matrix cells may file/comment concurrently. The
-            // worst case is a couple of duplicate issues filed on the
-            // same nightly when both happen to win the race against an
-            // empty issue list — acceptable, the maintainer closes one.
             const fs = require("fs");
-            let failedLines = "(no FAILED lines parsed; see logs)";
-            try {
-              const text = fs.readFileSync("pytest_output.txt", "utf-8");
-              const lines = text.split("\n").filter(l => l.startsWith("FAILED "));
-              if (lines.length > 0) failedLines = lines.join("\n");
-            } catch (e) { /* output file missing — fall through to default */ }
+            const path = require("path");
 
-            // Per-version title so each Python version owns its own
-            // tracking issue and can be closed independently when fixed.
-            const title =
-              `Nightly: notebook install check failed (Python ${process.env.PYTHON_VERSION})`;
+            const ALLOWED_VERSIONS = new Set(["3.11", "3.12", "3.13"]);
+            const MAX_FAILED_CHARS = 8000;
+            const logsDir = "failure-logs";
+            const files = fs.existsSync(logsDir)
+              ? fs.readdirSync(logsDir).sort()
+              : [];
+
+            const targets = [];
+            for (const file of files) {
+              const match = /^pytest-output-(.+)\.txt$/.exec(file);
+              if (!match || !ALLOWED_VERSIONS.has(match[1])) continue;
+              const pyVersion = match[1];
+              let failedLines = "(no FAILED lines parsed; see logs)";
+              try {
+                const raw = fs.readFileSync(path.join(logsDir, file), "utf-8");
+                const normalized = raw.replace(/\r\n?/g, "\n");
+                const lines = normalized
+                  .split("\n")
+                  .filter(l => l.startsWith("FAILED ") || l.startsWith("(check job failed"));
+                if (lines.length > 0) {
+                  failedLines = lines
+                    .join("\n")
+                    .replace(/```/g, "` ` `")
+                    .slice(0, MAX_FAILED_CHARS);
+                }
+              } catch (e) { /* output file unreadable — fall through to default */ }
+              targets.push({ pyVersion, failedLines });
+            }
+
+            if (targets.length === 0) {
+              targets.push({
+                pyVersion: "unknown",
+                failedLines: "(check job failed before uploading logs; see logs)",
+              });
+            }
+
             const { data: issues } = await github.rest.issues.listForRepo({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -91,25 +156,32 @@ jobs:
             const runUrl =
               `${context.serverUrl}/${context.repo.owner}/` +
               `${context.repo.repo}/actions/runs/${context.runId}`;
-            const body =
-              `Run: ${runUrl}\n` +
-              `Python: ${process.env.PYTHON_VERSION}\n\n` +
-              `\`\`\`\n${failedLines}\n\`\`\`\n\n` +
-              `See logs for full output.`;
-            const existing = issues.find(i => i.title === title);
-            if (existing) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: existing.number,
-                body,
-              });
-            } else {
-              await github.rest.issues.create({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                title,
-                body,
-                labels: ["nightly-failure"],
-              });
+
+            // Per-version title so each Python version owns its own
+            // tracking issue and can be closed independently when fixed.
+            for (const { pyVersion, failedLines } of targets) {
+              const title =
+                `Nightly: notebook install check failed (Python ${pyVersion})`;
+              const body =
+                `Run: ${runUrl}\n` +
+                `Python: ${pyVersion}\n\n` +
+                `\`\`\`\n${failedLines}\n\`\`\`\n\n` +
+                `See logs for full output.`;
+              const existing = issues.find(i => i.title === title);
+              if (existing) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  body,
+                });
+              } else {
+                await github.rest.issues.create({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  title,
+                  body,
+                  labels: ["nightly-failure"],
+                });
+              }
             }

@@ -10,7 +10,7 @@ import math
 import os
 import warnings
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -614,7 +614,9 @@ def transform_borders_one(
     borders_t = target_transform.inverse_transform(  # type: ignore
         borders.reshape(-1, 1).astype(np.float64)
     ).squeeze()
-    borders_t = ((borders_t - znorm_mean) / znorm_std).astype(borders.dtype)
+    # Exponentiated borders reach 1e66 and more; silence the float32 overflow warnings.
+    with np.errstate(over="ignore"):
+        borders_t = ((borders_t - znorm_mean) / znorm_std).astype(borders.dtype)
 
     broken_mask: npt.NDArray[np.bool_] | None = None
     if repair_nan_borders_after_transform:
@@ -719,3 +721,18 @@ def convert_batch_of_cat_ix_to_schema(
             feature_schema[-1].append(FeatureSchema(features=features))
 
     return feature_schema
+
+
+def as_tensor_to_read(array: np.ndarray | torch.Tensor, **kwargs: Any) -> torch.Tensor:
+    """`torch.as_tensor` of an array the caller only reads, which may be read-only.
+
+    Preprocessing can hand back the caller's own array, a read-only memmap among
+    them; torch warns about any read-only array it does not copy.
+    """
+    if not isinstance(array, (np.ndarray, torch.Tensor)):
+        raise TypeError(f"Expected an array or a tensor, got {type(array).__name__}.")
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", message="The given NumPy array is not writable"
+        )
+        return torch.as_tensor(array, **kwargs)

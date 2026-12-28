@@ -14,6 +14,16 @@ import torch
 from pydantic.dataclasses import dataclass
 from torch import Tensor, nn
 
+AttentionReadout = Literal["decoder", "last_icl"]
+"""An attention layer whose weights over the training rows can be read out.
+
+- `"decoder"`: the classification decoder, whose weights are the class vote.
+- `"last_icl"`: the last in-context-learning attention layer, for both tasks.
+"""
+
+RegressorAttentionReadout = Literal["last_icl"]
+"""The attention readouts of a regressor: it has no attention decoder."""
+
 
 @dataclass
 class ArchitectureConfig:
@@ -121,6 +131,19 @@ class PerformanceOptions:
     values on (``kv_grid_dtype``), when there is one, instead of ``kv_cache_dtype``.
     """
 
+    kv_cache_on_host: bool | None = None
+    """Whether a KV cache keeps its keys and values in host memory.
+
+    ``True`` keeps them there, and a forward on the cache copies to the device only
+    what it reads. ``False`` keeps them on the device. ``None`` (default) lets the
+    architecture decide. An architecture whose cache cannot be read from host memory
+    ignores this option.
+
+    The placement belongs to the cache: one built with its keys and values in host
+    memory keeps them there when it is moved with ``to``, so a forward on the cache
+    does not take this option again.
+    """
+
 
 class ArchitectureModule(Protocol):
     """Interface that modules containing model architectures should implement."""
@@ -189,6 +212,18 @@ class Architecture(nn.Module, ABC):
     TabPFNClassifier or TabPFNRegressor to form the complete model.
     """
 
+    supported_attention_readouts: frozenset[AttentionReadout] = frozenset()
+    """The attention readouts `forward` can return, see its `attention_readout`.
+
+    An architecture that lists any here takes an `attention_readout` keyword
+    argument in `forward`. When it is given, `forward` must also get
+    `only_return_standard_out=False`, and its output gains an
+    `"attention_readout"` entry of shape `(test rows, batch size, train rows)`:
+    the attention each test row pays to the training rows, averaged over heads,
+    summing to 1 over the training rows. The readout is an argument of the call,
+    not state of the model, so concurrent calls on one model do not interfere.
+    """
+
     @overload
     @abstractmethod
     def forward(
@@ -200,6 +235,7 @@ class Architecture(nn.Module, ABC):
         categorical_inds: list[list[int]] | None = None,
         performance_options: PerformanceOptions | None = None,
         task_type: str | None = None,
+        estimator_ids: list[int] | None = None,
     ) -> Tensor: ...
 
     @overload
@@ -213,6 +249,7 @@ class Architecture(nn.Module, ABC):
         categorical_inds: list[list[int]] | None = None,
         performance_options: PerformanceOptions | None = None,
         task_type: str | None = None,
+        estimator_ids: list[int] | None = None,
     ) -> dict[str, Tensor]: ...
 
     @abstractmethod
@@ -226,6 +263,7 @@ class Architecture(nn.Module, ABC):
         categorical_inds: list[list[int]] | None = None,
         performance_options: PerformanceOptions | None = None,
         task_type: str | None = None,
+        estimator_ids: list[int] | None = None,
     ) -> Tensor | dict[str, Tensor]:
         """Perform a forward pass.
 
@@ -254,6 +292,15 @@ class Architecture(nn.Module, ABC):
             performance_options: Performance and memory options for this forward pass.
                 If None, uses defaults (no memory saving, no recomputation).
             task_type: The type of task, typically "classification" or "regression".
+            estimator_ids: Zero-based ensemble positions, one per batch element.
+                These stay fixed across batching, cache construction, and prediction.
+
+        An architecture may also take an `additional_input` keyword argument: the
+        `additional_model_input` given to `fit`, passed unchanged. It is passed
+        only when given.
+        An architecture that supports attention readouts also takes an
+        `attention_readout` keyword argument, see `supported_attention_readouts`.
+        It is passed only when a readout is asked for.
 
         Returns:
             If `only_return_standard_out`, then a Tensor of shape
@@ -288,6 +335,20 @@ class Architecture(nn.Module, ABC):
         e.g. ``"int8"``.
         """
         return ("auto",)
+
+    def get_supported_sample_weight_modes(self) -> tuple[str, ...]:
+        """The `SAMPLE_WEIGHT_MODE` values this architecture supports.
+
+        An architecture that lists any mode takes two more keyword arguments in
+        `forward`, passed only when `fit` was given per-row weights:
+        `row_weights_NB2`, a tensor of shape `(train rows, batch size, 2)` in the
+        dtype of `x`, holding `(sample_weight, label_reliability)` per train
+        row with 1 as neutral, and `sample_weight_mode`, one of the listed
+        modes. A cached
+        predict passes them again, for a mode that acts in the decoder.
+        Supporting `"learned"` also means taking `label_reliability`.
+        """
+        return ()
 
     @property
     def estimator_batch_budget(self) -> EstimatorBatchBudget:

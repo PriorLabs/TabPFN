@@ -7,6 +7,107 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.5.0] - 2026-12-16
+
+### Added
+
+- Add `get_attention_readout` to `TabPFNClassifier` and `TabPFNRegressor` (TabPFN v3 and v3.5). It returns the attention that test rows put on train rows, from the classifier's attention decoder (`layer="decoder"`) or from the last ICL layer (`layer="last_icl"`, also for regression). A regressor fitted on several targets returns one readout per target. ([#1482](https://github.com/PriorLabs/TabPFN/pull/1482))
+
+### Fixed
+
+- `import tabpfn` works with scikit-learn 1.10, and on it the CPU quantile preprocessing gives the same features as on earlier versions. ([#1487](https://github.com/PriorLabs/TabPFN/pull/1487))
+- Fix `inference_precision=torch.bfloat16`, which raised `TypeError: Got unsupported ScalarType BFloat16` in fit or predict. The GPU preprocessing now reads the rows in float32 and casts them to bfloat16 only for the model. ([#1490](https://github.com/PriorLabs/TabPFN/pull/1490))
+
+
+## [10.4.0] - 2026-12-14
+
+### Added
+
+- Add a FlashAttention-4 attention backend for Hopper and Blackwell GPUs, installed with `pip install "tabpfn[fa4]"` (or `[fa4-cu13]` on CUDA 13) and used automatically for fp16 attention. bf16 stays on SDPA on Blackwell, with a one-time warning. The FA3 backend is unchanged and, when installed, still takes the Hopper calls it took before; FA4 serves the rest. ([#1291](https://github.com/PriorLabs/TabPFN/pull/1291))
+- Add multi-target regression to `TabPFNRegressor`: `fit` accepts `y` of shape `(n_samples, n_targets)`, and `predict` returns one column per target. With an integer `random_state`, each target is predicted exactly as a separate single-target fit would predict it, and all targets share one copy of the model weights. The per-target regressors are available as `target_estimators_`. ([#1449](https://github.com/PriorLabs/TabPFN/pull/1449))
+- Add multi-target finetuning to `FinetunedTabPFNRegressor`: `fit` accepts `y` of shape `(n_samples, n_targets)` and finetunes one shared model on all targets, and `predict` returns one column per target. Validation weighs every target equally, whatever its scale. ([#1450](https://github.com/PriorLabs/TabPFN/pull/1450))
+- Add an experimental `additional_model_input` argument to `fit`. It is passed unchanged to the model, for architectures that support it. ([#1472](https://github.com/PriorLabs/TabPFN/pull/1472))
+
+### Changed
+
+- A `kv_cache_precision` that the model does not support now raises a `ValueError`, instead of warning and keeping the cache unquantized. `"adaptive"` on such a model uses the model's default. ([#1469](https://github.com/PriorLabs/TabPFN/pull/1469))
+
+
+## [10.3.0] - 2026-11-26
+
+### Added
+
+- Add `SKILL.md`, a usage guide for coding agents that use TabPFN. ([#1443](https://github.com/PriorLabs/TabPFN/pull/1443))
+- Add the `TABPFN_HOST_MODEL_INPUT_MIN_BYTES` setting: the input size from which a model that reads its input from host memory gets it there instead of on the inference device (default 16 GiB). ([#1451](https://github.com/PriorLabs/TabPFN/pull/1451))
+- Add a `kv_cache_on_host` option to `TabPFNClassifier`/`TabPFNRegressor` for `fit_mode="fit_with_cache"`: whether the KV cache keeps its keys and values in host memory. `None` (default) lets the model architecture decide. ([#1457](https://github.com/PriorLabs/TabPFN/pull/1457))
+
+### Changed
+
+- `fit_mode="fit_with_cache"` writes an ensemble member that shares the caller's table to the device a block of rows at a time, rather than building the member's whole table on the host first. ([#1445](https://github.com/PriorLabs/TabPFN/pull/1445))
+- The fingerprint feature copies and rounds a block of rows at a time on the host, rather than the whole table, so GPU preprocessing no longer holds two host copies of each ensemble member's training table. ([#1446](https://github.com/PriorLabs/TabPFN/pull/1446))
+- At predict, a float32 test table with categorical columns is cleaned into a float32 table, so ensemble members whose CPU preprocessing only selects, reorders or encodes (as with GPU preprocessing) read it and hold only the columns they encode, also when they subsample features, rather than a float64 copy each. Members that cannot share it encode their own copy in place. ([#1448](https://github.com/PriorLabs/TabPFN/pull/1448))
+- `fit_with_cache` uses less peak GPU and host memory on large tables. ([#1451](https://github.com/PriorLabs/TabPFN/pull/1451))
+- The `fit_with_cache` build tells a model whose `forward` takes `free_x_host` that it may free a host-memory input once it has read it. ([#1452](https://github.com/PriorLabs/TabPFN/pull/1452))
+- Date and text expansion does not copy the input frame. The columns that it keeps share the input's memory. ([#1459](https://github.com/PriorLabs/TabPFN/pull/1459))
+- `fit` validates and cleans the input one range of columns at a time when reading it whole would convert all of it. The cleaned table is float32 when every ensemble member reads float32, as with GPU preprocessing. This reduces host memory for tables with integer, boolean, nullable, categorical, string, date or float64 columns. Predictions are the same as with a float64 table: the constant columns and the feature-importance order are decided on the input before the cast to float32. If float32 cannot hold the category or group codes exactly, the table stays float64. ([#1460](https://github.com/PriorLabs/TabPFN/pull/1460))
+- Inside `overwrite_fit_input()`, `fit` frees the memory of its input while it cleans it. It empties a frame after the targets are validated and frees the frame's blocks during cleaning. For a float32 table, it casts a wider numeric array to float32 in the array's own memory. A fit never writes into the memory of a read-only array or of an array that another fitted model reads. A fit refuses an input whose memory an earlier fit overwrote. ([#1462](https://github.com/PriorLabs/TabPFN/pull/1462))
+- Ensemble preprocessing copies the columns each member reads faster, which speeds up fit and predict on wide tables, in particular those with date or text columns. ([#1463](https://github.com/PriorLabs/TabPFN/pull/1463))
+- With `fit_mode="fit_with_cache"` and GPU preprocessing, preparing the training data needs less GPU memory, so larger tables fit without CUDA out-of-memory errors. ([#1465](https://github.com/PriorLabs/TabPFN/pull/1465))
+- The GPU-preprocessed model input of an ensemble member can be produced one block of cells at a time, without building the whole input. ([#1467](https://github.com/PriorLabs/TabPFN/pull/1467))
+- When an ensemble member's model input is held in host memory, a model that reads row sources gets the input as blocks computed on demand. The whole input is not built. ([#1468](https://github.com/PriorLabs/TabPFN/pull/1468))
+
+### Fixed
+
+- The `safepower` preprocessing no longer turns numeric columns that lie far from zero relative to their spread, such as years or coordinates, into a constant, and its CPU and GPU implementations now agree on such columns. Models whose configuration applies `safepower` to features (among the bundled ones the v2 regressor) can give different predictions on tables with such a column; other columns are unchanged up to rounding. No configuration change is needed. ([#1464](https://github.com/PriorLabs/TabPFN/pull/1464))
+- With GPU preprocessing, the `safepower` feature transform gives the same results on tables large enough to be processed in parts as it does on smaller ones. ([#1465](https://github.com/PriorLabs/TabPFN/pull/1465))
+- The `"zero_inflated"` preset of `TabPFNRegressor` now sets `REGRESSION_TARGET_SIGN_FLIP=False` and `AVERAGE_BEFORE_SOFTMAX=False`. A key in `inference_config` or an `average_before_softmax` argument still wins. ([#1470](https://github.com/PriorLabs/TabPFN/pull/1470))
+
+
+## [10.2.0] - 2026-11-17
+
+### Added
+
+- Add `TabPFNRegressor(presets=...)`, named bundles of `inference_config` values. The `"zero_inflated"` preset is for nonnegative targets with many exact zeros: it sets the `log_fixed_atom` target transform and the `nonnegative_and_capped` readout. On the models up to TabPFN-3.5 it sets `log_quantile_gap` with the same readout instead. `fit` suggests the preset, once per process, for nonnegative targets with more than 20% zeros and at least 50 widely spread, non-count positives. ([#1413](https://github.com/PriorLabs/TabPFN/pull/1413))
+- With GPU preprocessing, a table held in host memory goes through the selective steps (quantile, squashing, safepower, robust) a block at a time, and the fingerprint hashes it where it is. Any other step that cannot run by blocks raises on such a table. ([#1426](https://github.com/PriorLabs/TabPFN/pull/1426))
+- Add the `"grouped"` preset for `group_col` data, on both estimators: `presets="grouped"` sets `APPEND_GROUP_AGGREGATES=True` and `POOL_GROUP_PREDICTIONS="mean"`. `TabPFNClassifier` gets the `presets` argument for it. Both modes are computed over the rows passed to predict, so predict all rows of a group in one call. ([#1434](https://github.com/PriorLabs/TabPFN/pull/1434))
+
+### Changed
+
+- A CPU preprocessing pipeline that writes nothing into a float32 input no longer copies it at predict, nor at fit inside `overwrite_fit_input()`. ([#1425](https://github.com/PriorLabs/TabPFN/pull/1425))
+- With GPU preprocessing, random sign flips and the feature shuffle write into a table they may consume, and run on a table held in host memory without moving it to the GPU. ([#1438](https://github.com/PriorLabs/TabPFN/pull/1438))
+- With GPU preprocessing, the quantile, squashing and safepower steps transform a table they may consume in place, a block of columns at a time. Quantile and safepower can then differ from a fit over all columns by float rounding. ([#1440](https://github.com/PriorLabs/TabPFN/pull/1440))
+- When every CPU preprocessing step only selects, reorders or encodes (as with GPU preprocessing), ensemble members fitted inside `overwrite_fit_input()` read the caller's table and hold only the categorical columns they encode, rather than a copy each. At predict, a test table without categorical columns is read the same way. ([#1442](https://github.com/PriorLabs/TabPFN/pull/1442))
+
+
+## [10.1.0] - 2026-11-17
+
+### Breaking Changes
+
+- `fit` now accepts `sample_weight`, so scikit-learn meta-estimators pass weights to it, and `fit` raises for models without `SAMPLE_WEIGHT_MODE`. `BaggingClassifier(TabPFNClassifier())` and `BaggingRegressor(TabPFNRegressor())` raise in `fit` with any `bootstrap` and `max_samples`, because they pass their row counts as weights instead of fitting on a row subset. `CalibratedClassifierCV(TabPFNClassifier()).fit(X, y, sample_weight=w)` raises instead of warning that the estimator ignores the weights. No released model supports sample weights yet. ([#1415](https://github.com/PriorLabs/TabPFN/pull/1415))
+- A missing value in a `group_col` column now raises in `fit` and `predict`. Before, such a row was treated as belonging to no known group. ([#1418](https://github.com/PriorLabs/TabPFN/pull/1418))
+
+### Added
+
+- Add the `log_quantile_gap`, `log_fixed_atom` and `log1p_target` regression target transforms for nonnegative targets. `log_quantile_gap` and `log_fixed_atom` decode a range to exactly 0 for zero-inflated targets. `log1p_target` encodes log1p(y) of the raw target and decodes negative codes to 0. ([#1409](https://github.com/PriorLabs/TabPFN/pull/1409))
+- Add `InferenceConfig.REGRESSION_READOUT`. With `"nonnegative_and_capped"`, the regression outputs of a nonnegative target are read from the ensemble's averaged distribution of max(Y, 0) given Y <= y_max, with y_max the largest training target. ([#1410](https://github.com/PriorLabs/TabPFN/pull/1410))
+- Add `RegressorTuningConfig.calibrate_mean`. It multiplies the predicted mean by a constant fitted on the tuning holdout rows. Its only `mean_calibration_mode`, `"tweedie"`, picks the constant that minimizes the Tweedie deviance (power `mean_calibration_power`, default 1.5). ([#1411](https://github.com/PriorLabs/TabPFN/pull/1411))
+- `RegressorTuningConfig.calibrate_mean` weights each tuning holdout row by `sample_weight * label_reliability`. For an exposure, pass the rate as the target and the exposure as `sample_weight`. ([#1412](https://github.com/PriorLabs/TabPFN/pull/1412))
+- `TabPFNClassifier.fit` and `TabPFNRegressor.fit` take experimental `sample_weight` and `label_reliability` arguments, applied by models whose inference config sets `SAMPLE_WEIGHT_MODE`. For every other model `fit` raises when they are given. ([#1415](https://github.com/PriorLabs/TabPFN/pull/1415))
+- Two `inference_config` flags add transductive modes for `group_col` data: `APPEND_GROUP_AGGREGATES` appends per-group aggregates of the features, and `POOL_GROUP_PREDICTIONS` gives the rows of a group their mean or geometric-mean prediction when every group has one label. A missing value in a `group_col` column is now refused. ([#1418](https://github.com/PriorLabs/TabPFN/pull/1418))
+- `sample_weight` and `label_reliability` can be combined with `tuning_config`: each tuning fold is fit with the weights of its rows, and a holdout row counts in the tuned metric in proportion to `sample_weight * label_reliability`. ([#1428](https://github.com/PriorLabs/TabPFN/pull/1428))
+- Add `InferenceConfig.AVERAGE_BEFORE_SOFTMAX`, so a checkpoint can set whether the ensemble averages logits or probabilities. `average_before_softmax` now defaults to `"auto"`, which uses the checkpoint's value. ([#1432](https://github.com/PriorLabs/TabPFN/pull/1432))
+
+### Changed
+
+- Lower peak host and GPU memory when fitting and predicting on large tables: preprocessing works in place by blocks, a float32 input stays float32 where the values are not changed, and the model input can stay in host memory for a model whose `forward` takes `x_host`. Add `tabpfn.preprocessing.clean.overwrite_fit_input()` to let `fit` write into an array the caller will not read again. ([#1422](https://github.com/PriorLabs/TabPFN/pull/1422))
+- With `ENABLE_GPU_PREPROCESSING`, the `robust` preset runs on the GPU in float32. ([#1424](https://github.com/PriorLabs/TabPFN/pull/1424))
+- With `APPEND_GROUP_AGGREGATES`, the fit selects the per-group aggregates faster: on `n_preprocessing_jobs` threads, and for numeric columns on the GPU when `ENABLE_GPU_PREPROCESSING` is set and the estimator runs on a CUDA device. The default of one job on CPU is unchanged. ([#1429](https://github.com/PriorLabs/TabPFN/pull/1429))
+
+### Fixed
+
+- `TabPFNRegressor.predict` with `fit_mode="fit_with_cache"` now predicts large test sets in blocks of rows, so peak memory no longer grows with the number of test rows. The block size is set by `TABPFN_MAX_REGRESSOR_PREDICT_ROWS` (default 65,536; 0 disables it). ([#1417](https://github.com/PriorLabs/TabPFN/pull/1417))
+
+
 ## [10.0.0] - 2026-11-13
 
 ### Breaking Changes

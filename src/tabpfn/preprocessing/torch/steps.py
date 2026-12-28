@@ -4,27 +4,30 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from typing_extensions import override
 
 import numpy as np
 import torch
 
-from tabpfn.preprocessing.datamodel import FeatureModality
+from tabpfn.preprocessing.datamodel import FeatureModality, FeatureSchema
 from tabpfn.preprocessing.steps.add_fingerprint_features_step import (
     AddFingerprintFeaturesStep,
 )
 from tabpfn.preprocessing.steps.add_svd_features_step import get_svd_n_components
 from tabpfn.preprocessing.torch.pipeline_interface import (
+    IN_PLACE_BLOCK_BYTES,
+    BlockFit,
     TorchPreprocessingStep,
     TorchPreprocessingStepResult,
-    _move_cache_to_device,
 )
 from tabpfn.preprocessing.torch.torch_quantile_transformer import (
     TorchQuantileTransformer,
 )
+from tabpfn.preprocessing.torch.torch_robust_scaler import TorchRobustScaler
 from tabpfn.preprocessing.torch.torch_safe_power_transformer import (
     TorchSafePowerTransformer,
+    fit_chunk_columns,
 )
 from tabpfn.preprocessing.torch.torch_soft_clip_outliers import TorchSoftClipOutliers
 from tabpfn.preprocessing.torch.torch_squashing_scaler import TorchSquashingScaler
@@ -35,9 +38,34 @@ from tabpfn.preprocessing.torch.torch_svd import (
 )
 from tabpfn.utils import infer_random_state
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+class TorchSelectiveStep(TorchPreprocessingStep):
+    """A step that transforms only the columns CPU preprocessing marked for it.
+
+    The marked columns are known when the step is built, and the pipeline passes
+    them as `column_indices`.
+    """
+
+    columnwise = True
+
+    _target_column_indices: list[int]
+
+    @override
+    def target_columns(
+        self,
+        feature_schema: FeatureSchema,
+        modalities: set[FeatureModality] | None,
+    ) -> list[int]:
+        return list(self._target_column_indices)
+
 
 class TorchRandomSignFlipStep(TorchPreprocessingStep):
     """Randomly negate columns with signs shared across rows."""
+
+    runs_on_input_device = True
 
     def __init__(self, random_state: int | np.random.Generator | None) -> None:
         super().__init__()
@@ -51,35 +79,60 @@ class TorchRandomSignFlipStep(TorchPreprocessingStep):
         column_indices: list[int],
         num_train_rows: int,
         fitted_cache: dict[str, torch.Tensor] | None = None,
+        *,
+        in_place: bool = False,
     ) -> TorchPreprocessingStepResult:
         if fitted_cache is None:
             # Fitting needs only the shape; slicing avoids gathering the table.
             fitted_cache = self._fit(x[:0, :, : len(column_indices)])
 
-        if column_indices == list(range(x.shape[-1])):
-            transformed, _, _ = self._transform(x, fitted_cache)
-        else:
-            transformed = x.clone()
-            signs = fitted_cache["signs"].to(x)
-            start = 0
-            while start < len(column_indices):
-                end = start + 1
-                stride = (
-                    max(1, column_indices[end] - column_indices[start])
-                    if end < len(column_indices)
-                    else 1
-                )
-                while (
-                    end < len(column_indices)
-                    and column_indices[end] == column_indices[end - 1] + stride
-                ):
-                    end += 1
-                transformed[
-                    ..., column_indices[start] : column_indices[end - 1] + 1 : stride
-                ].mul_(signs[..., start:end])
-                start = end
+        signs = fitted_cache["signs"].to(x)
+        # Runs of evenly spaced columns, multiplied where they are, leave the other
+        # columns' bits as they were.
+        transformed = x if in_place else x.clone()
+        start = 0
+        while start < len(column_indices):
+            end = start + 1
+            stride = (
+                max(1, column_indices[end] - column_indices[start])
+                if end < len(column_indices)
+                else 1
+            )
+            while (
+                end < len(column_indices)
+                and column_indices[end] == column_indices[end - 1] + stride
+            ):
+                end += 1
+            transformed[
+                ..., column_indices[start] : column_indices[end - 1] + 1 : stride
+            ].mul_(signs[..., start:end])
+            start = end
 
         return TorchPreprocessingStepResult(x=transformed, fitted_cache=fitted_cache)
+
+    @property
+    @override
+    def fits_by_blocks(self) -> bool:
+        return True
+
+    @override
+    def fit_by_blocks(
+        self,
+        read_train: Callable[[slice], torch.Tensor],
+        num_columns: int,
+        num_rows: int,
+        num_train_rows: int,
+        *,
+        cell_bytes: int,
+        staged: bool,
+    ) -> BlockFit:
+        # The signs depend on the number of columns only.
+        signs = self._fit(torch.empty((0, 1, num_columns)))["signs"].reshape(-1)
+
+        def transform(x: torch.Tensor, positions: np.ndarray) -> torch.Tensor:
+            return x.mul_(signs[positions].to(x))
+
+        return BlockFit(transform)
 
     @override
     def _fit(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -93,7 +146,7 @@ class TorchRandomSignFlipStep(TorchPreprocessingStep):
     def _transform(
         self, x: torch.Tensor, fitted_cache: dict[str, torch.Tensor]
     ) -> tuple[torch.Tensor, None, None]:
-        return x * fitted_cache["signs"].to(x), None, None
+        raise NotImplementedError("`fit_transform` applies the signs.")
 
 
 class TorchQuantileTransformerStep(TorchPreprocessingStep):
@@ -184,6 +237,8 @@ class TorchSquashingScalerStep(TorchPreprocessingStep):
 class TorchSoftClipOutliersStep(TorchPreprocessingStep):
     """Pipeline step wrapper for TorchSoftClipOutliers."""
 
+    columnwise = True
+
     def __init__(self, n_sigma: float = 4.0) -> None:
         """Initialize the outlier removal step.
 
@@ -208,7 +263,7 @@ class TorchSoftClipOutliersStep(TorchPreprocessingStep):
         return self._outlier_remover.transform(x, fitted_cache=fitted_cache), None, None
 
 
-class TorchSelectiveQuantileTransformerStep(TorchPreprocessingStep):
+class TorchSelectiveQuantileTransformerStep(TorchSelectiveStep):
     """Quantile transformer that only transforms specified column indices.
 
     This step needs to be registered with ``modalities=None`` in the GPU pipeline so it
@@ -216,6 +271,9 @@ class TorchSelectiveQuantileTransformerStep(TorchPreprocessingStep):
     and applies the quantile transform, and writes the results back. All other columns
     are left unchanged.
     """
+
+    shared_cache_keys = frozenset({"references"})
+    computes_on_cpu_for_mps = True
 
     def __init__(
         self,
@@ -233,40 +291,6 @@ class TorchSelectiveQuantileTransformerStep(TorchPreprocessingStep):
         self._target_column_indices = target_column_indices
 
     @override
-    def fit_transform(
-        self,
-        x: torch.Tensor,
-        column_indices: list[int],
-        num_train_rows: int,
-        fitted_cache: dict[str, torch.Tensor] | None = None,
-    ) -> TorchPreprocessingStepResult:
-        """Override to select only target columns for quantile transform."""
-        del column_indices
-        orig_device = x.device
-
-        # The quantile transform uses many small ops (searchsorted, gather,
-        # where) that are faster on CPU than on MPS due to per-kernel launch
-        # overhead.  On CUDA the GPU is preferred.
-        run_on_cpu = orig_device.type == "mps"
-        compute_device = torch.device("cpu") if run_on_cpu else orig_device
-        target_x = x[:, :, self._target_column_indices].to(compute_device)
-        if fitted_cache is None:
-            fitted_cache = self._qt.fit(target_x[:num_train_rows])
-        else:
-            fitted_cache = _move_cache_to_device(fitted_cache, compute_device)
-
-        # Written over its own input, so the transform's intermediates sit next
-        # to this one target-sized buffer only, and never next to the clone.
-        target_x = self._qt.transform(
-            target_x, fitted_cache=fitted_cache, out=target_x
-        ).to(orig_device)
-
-        x = x.clone()
-        x[:, :, self._target_column_indices] = target_x
-
-        return TorchPreprocessingStepResult(x=x, fitted_cache=fitted_cache)
-
-    @override
     def _fit(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
         return self._qt.fit(x)
 
@@ -276,10 +300,12 @@ class TorchSelectiveQuantileTransformerStep(TorchPreprocessingStep):
         x: torch.Tensor,
         fitted_cache: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor | None, FeatureModality | None]:
-        return self._qt.transform(x, fitted_cache=fitted_cache), None, None
+        # `x` is the step's own copy of its columns, so the transform writes over it
+        # and its intermediates sit next to this one buffer only.
+        return self._qt.transform(x, fitted_cache=fitted_cache, out=x), None, None
 
 
-class TorchSelectiveSquashingScalerStep(TorchPreprocessingStep):
+class TorchSelectiveSquashingScalerStep(TorchSelectiveStep):
     """Squashing scaler that only transforms specified column indices.
 
     Mirrors :class:`TorchSelectiveQuantileTransformerStep`: this step needs to be
@@ -288,6 +314,8 @@ class TorchSelectiveSquashingScalerStep(TorchPreprocessingStep):
     squashing scaler, writing the results back. All other columns are left
     unchanged.
     """
+
+    computes_on_cpu_for_mps = True
 
     def __init__(
         self,
@@ -303,39 +331,64 @@ class TorchSelectiveSquashingScalerStep(TorchPreprocessingStep):
         self._target_column_indices = target_column_indices
 
     @override
-    def fit_transform(
+    def _fit(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        return self._scaler.fit(x)
+
+    @override
+    def _transform(
         self,
         x: torch.Tensor,
-        column_indices: list[int],
-        num_train_rows: int,
-        fitted_cache: dict[str, torch.Tensor] | None = None,
-    ) -> TorchPreprocessingStepResult:
-        """Override to select only target columns for squashing scaler."""
-        del column_indices
-        orig_device = x.device
-        target_x = x[:, :, self._target_column_indices]
+        fitted_cache: dict[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor | None, FeatureModality | None]:
+        return self._scaler.transform(x, fitted_cache=fitted_cache), None, None
 
-        # The squashing scaler is dominated by torch.nanquantile (sort-based)
-        # plus several small element-wise kernels.  On MPS, per-kernel launch
-        # overhead makes this slower than CPU; on CUDA the GPU is preferred.
-        run_on_cpu = orig_device.type == "mps"
-        if run_on_cpu:
-            target_x = target_x.cpu()
 
-        if fitted_cache is None:
-            fitted_cache = self._scaler.fit(target_x[:num_train_rows])
-        else:
-            fitted_cache = _move_cache_to_device(fitted_cache, target_x.device)
+class TorchSelectiveSafePowerStep(TorchSelectiveStep):
+    """Safe power transform that only transforms specified column indices.
 
-        transformed = self._scaler.transform(target_x, fitted_cache=fitted_cache)
+    Register with ``modalities=None``, like
+    :class:`TorchSelectiveQuantileTransformerStep`.
+    """
 
-        if run_on_cpu:
-            transformed = transformed.to(orig_device)
+    computes_on_cpu_for_mps = True
 
-        x = x.clone()
-        x[:, :, self._target_column_indices] = transformed
+    def __init__(self, target_column_indices: list[int]) -> None:
+        super().__init__()
+        self._transformer = TorchSafePowerTransformer()
+        self._target_column_indices = target_column_indices
 
-        return TorchPreprocessingStepResult(x=x, fitted_cache=fitted_cache)
+    @override
+    def _fit_column_group(self, num_train_rows: int) -> int:
+        return fit_chunk_columns(num_train_rows)
+
+    @override
+    def _fit(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        # The transformer flattens the batch into the columns; the block runners
+        # slice and join the cache by columns, along its last dimension.
+        cache = self._transformer.fit(x)
+        return {key: value.reshape(x.shape[1:]) for key, value in cache.items()}
+
+    @override
+    def _transform(
+        self,
+        x: torch.Tensor,
+        fitted_cache: dict[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor | None, FeatureModality | None]:
+        flat = {key: value.reshape(-1) for key, value in fitted_cache.items()}
+        return self._transformer.transform(x, fitted_cache=flat), None, None
+
+
+class TorchSelectiveRobustScalerStep(TorchSelectiveStep):
+    """Robust scaling of the specified column indices.
+
+    Register with ``modalities=None``, like
+    :class:`TorchSelectiveQuantileTransformerStep`.
+    """
+
+    def __init__(self, target_column_indices: list[int]) -> None:
+        super().__init__()
+        self._scaler = TorchRobustScaler()
+        self._target_column_indices = target_column_indices
 
     @override
     def _fit(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -350,62 +403,6 @@ class TorchSelectiveSquashingScalerStep(TorchPreprocessingStep):
         return self._scaler.transform(x, fitted_cache=fitted_cache), None, None
 
 
-class TorchSelectiveSafePowerStep(TorchPreprocessingStep):
-    """Safe power transform that only transforms specified column indices.
-
-    Register with ``modalities=None``, like
-    :class:`TorchSelectiveQuantileTransformerStep`.
-    """
-
-    def __init__(self, target_column_indices: list[int]) -> None:
-        super().__init__()
-        self._transformer = TorchSafePowerTransformer()
-        self._target_column_indices = target_column_indices
-
-    @override
-    def fit_transform(
-        self,
-        x: torch.Tensor,
-        column_indices: list[int],
-        num_train_rows: int,
-        fitted_cache: dict[str, torch.Tensor] | None = None,
-    ) -> TorchPreprocessingStepResult:
-        """Override to select only target columns for the power transform."""
-        del column_indices
-        orig_device = x.device
-        target_x = x[:, :, self._target_column_indices]
-
-        # MPS has no float64.
-        run_on_cpu = orig_device.type == "mps"
-        if run_on_cpu:
-            target_x = target_x.cpu()
-
-        if fitted_cache is None:
-            fitted_cache = self._transformer.fit(target_x[:num_train_rows])
-        else:
-            fitted_cache = _move_cache_to_device(fitted_cache, target_x.device)
-
-        transformed = self._transformer.transform(target_x, fitted_cache=fitted_cache)
-        del target_x  # free before the full-size clone below
-
-        x = x.clone()
-        x[:, :, self._target_column_indices] = transformed.to(orig_device)
-
-        return TorchPreprocessingStepResult(x=x, fitted_cache=fitted_cache)
-
-    @override
-    def _fit(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
-        return self._transformer.fit(x)
-
-    @override
-    def _transform(
-        self,
-        x: torch.Tensor,
-        fitted_cache: dict[str, torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor | None, FeatureModality | None]:
-        return self._transformer.transform(x, fitted_cache=fitted_cache), None, None
-
-
 class TorchShuffleFeaturesStep(TorchPreprocessingStep):
     """Shuffle features on GPU, consistent with CPU ShuffleFeaturesStep.
 
@@ -416,6 +413,8 @@ class TorchShuffleFeaturesStep(TorchPreprocessingStep):
     The permutation is computed using the same logic and random state as the CPU
     ``ShuffleFeaturesStep`` to guarantee identical results.
     """
+
+    runs_on_input_device = True
 
     def __init__(
         self,
@@ -435,20 +434,54 @@ class TorchShuffleFeaturesStep(TorchPreprocessingStep):
         column_indices: list[int],
         num_train_rows: int,
         fitted_cache: dict[str, torch.Tensor] | None = None,
+        *,
+        in_place: bool = False,
     ) -> TorchPreprocessingStepResult:
-        """Override to apply permutation to the full tensor."""
+        """Override to apply permutation to the full tensor.
+
+        In place, a block of rows at a time, which bounds the permuted copy to one
+        block.
+        """
         del column_indices
         if fitted_cache is None:
             fitted_cache = self._fit(x[:num_train_rows])
 
         perm = fitted_cache["permutation"]
-        x_shuffled = x[:, :, perm.to(x.device)]
+        if in_place:
+            row_bytes = x.shape[1] * x.shape[2] * x.element_size()
+            rows = max(1, IN_PLACE_BLOCK_BYTES // max(1, row_bytes))
+            columns = perm.to(x.device)
+            for start in range(0, x.shape[0], rows):
+                x[start : start + rows] = x[start : start + rows][:, :, columns]
+            x_shuffled = x
+        else:
+            x_shuffled = x[:, :, perm.to(x.device)]
 
         return TorchPreprocessingStepResult(
             x=x_shuffled,
             fitted_cache=fitted_cache,
             schema_permutation=perm.tolist(),
         )
+
+    @property
+    @override
+    def fits_by_blocks(self) -> bool:
+        return True
+
+    @override
+    def fit_by_blocks(
+        self,
+        read_train: Callable[[slice], torch.Tensor],
+        num_columns: int,
+        num_rows: int,
+        num_train_rows: int,
+        *,
+        cell_bytes: int,
+        staged: bool,
+    ) -> BlockFit:
+        # The permutation depends on the number of columns only.
+        permutation = self._fit(torch.empty((0, 1, num_columns)))["permutation"]
+        return BlockFit(None, permutation.tolist())
 
     @override
     def _fit(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -621,6 +654,9 @@ class TorchAddFingerprintFeaturesStep(TorchPreprocessingStep):
     TODO: Implement this on GPU natively.
     """
 
+    # It hashes on the CPU whatever the device.
+    runs_on_input_device = True
+
     @override
     def added_feature_prefix(self) -> str:
         return "fingerprint"
@@ -632,9 +668,11 @@ class TorchAddFingerprintFeaturesStep(TorchPreprocessingStep):
         column_indices: list[int],
         num_train_rows: int,
         fitted_cache: dict[str, torch.Tensor] | None = None,
+        *,
+        in_place: bool = False,
     ) -> TorchPreprocessingStepResult:
         """Compute fingerprints and return them as added columns."""
-        del column_indices  # operates on all columns
+        del column_indices, in_place  # operates on all columns
 
         n_rows, batch_size, n_cols = x.shape
 

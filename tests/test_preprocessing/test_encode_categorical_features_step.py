@@ -6,18 +6,26 @@ from __future__ import annotations
 
 import dataclasses
 from typing import Any
+from unittest import mock
 
 import numpy as np
 import pytest
 from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder
+from sklearn.utils.fixes import parse_version
 
+from tabpfn.misc._sklearn_compat import sklearn_version
+from tabpfn.preprocessing import pipeline_interface
 from tabpfn.preprocessing.datamodel import (
     Feature,
     FeatureModality,
     FeatureSchema,
     GPUTransformType,
 )
-from tabpfn.preprocessing.pipeline_interface import PreprocessingPipeline
+from tabpfn.preprocessing.pipeline_interface import (
+    _STEP_OWNS_INPUT,
+    PreprocessingPipeline,
+)
 from tabpfn.preprocessing.steps import EncodeCategoricalFeaturesStep
 from tabpfn.preprocessing.steps.preprocessing_helpers import EfficientColumnTransformer
 
@@ -675,7 +683,32 @@ def test__encode_categorical__ordinal__step_output_matches_column_transformer() 
     reference = _plain_column_transformer(X, cat_indices).fit_transform(X)
 
     np.testing.assert_array_equal(result.X, reference)
-    assert np.isfortran(result.X) == np.isfortran(reference)
+    # scikit-learn 1.10's ColumnTransformer returns Fortran order where earlier
+    # versions return C order. The SVD step pins its own input layout, so only the
+    # values must match there.
+    if sklearn_version < parse_version("1.10"):
+        assert np.isfortran(result.X) == np.isfortran(reference)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("cat_indices", [[1, 3], [2], [0, 1, 2, 3]])
+def test__encode_categorical__ordinal__transform_matches_column_transformer(
+    dtype: type, cat_indices: list[int]
+) -> None:
+    """At predict, the step's values are those a plain ColumnTransformer gives."""
+    X = _ordinal_case(np.float64, cat_indices, with_nan=True)
+    schema = _make_feature_schema(X.shape[1], cat_indices)
+    step = EncodeCategoricalFeaturesStep("ordinal", random_state=0)
+    step.fit_transform(X.astype(dtype), schema)
+    reference = _plain_column_transformer(X, cat_indices).fit(X)
+    test = X[::3].astype(dtype)
+    test[1, cat_indices[0]] = 99.0  # a category unseen at fit
+
+    result = step.transform(test).X
+
+    np.testing.assert_array_equal(
+        result.astype(np.float64), reference.transform(test.astype(np.float64))
+    )
 
 
 def test__encode_categorical__ordinal__one_row_fit_learns_every_category() -> None:
@@ -701,3 +734,57 @@ def test__encode_categorical__ordinal__one_row_fit_learns_every_category() -> No
     assert len(fitted.categories_) == len(expected.categories_)
     for learned, wanted in zip(fitted.categories_, expected.categories_, strict=True):
         np.testing.assert_array_equal(learned, wanted)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("transform_name", ["ordinal", "ordinal_shuffled"])
+def test__fit_transform__input_handed_over__matches_a_fresh_output(
+    dtype: type, transform_name: str
+) -> None:
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((500, 6)).astype(dtype)
+    X[:, 1] = rng.integers(0, 5, 500)
+    X[:, 4] = rng.integers(0, 3, 500)
+    X[7, 4] = np.nan
+    schema = FeatureSchema.from_only_categorical_indices([1, 4], 6)
+
+    fresh = EncodeCategoricalFeaturesStep(transform_name, random_state=0)
+    expected = fresh.fit_transform(X.copy(), schema)
+
+    owned = EncodeCategoricalFeaturesStep(transform_name, random_state=0)
+    token = _STEP_OWNS_INPUT.set(True)
+    try:
+        result = owned.fit_transform(X.copy(), schema)
+    finally:
+        _STEP_OWNS_INPUT.reset(token)
+
+    np.testing.assert_array_equal(result.X.astype(np.float64), expected.X)
+    assert result.feature_schema == expected.feature_schema
+    test = rng.standard_normal((40, 6)).astype(dtype)
+    test[:, 1] = rng.integers(0, 6, 40)
+    test[:, 4] = rng.integers(0, 3, 40)
+    np.testing.assert_array_equal(owned.transform(test).X, fresh.transform(test).X)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int64])
+def test__permute_columns_in_place__matches_fancy_indexing(dtype: type) -> None:
+    rng = np.random.default_rng(1)
+    X = (rng.standard_normal((1000, 7)) * 10).astype(dtype)
+    order = [3, 0, 6, 1, 5, 2, 4]
+    expected = X[:, order]
+    with mock.patch.object(pipeline_interface, "PERMUTE_BLOCK_BYTES", 7 * 8 * 33):
+        out = pipeline_interface.permute_columns_in_place(X, order)
+    assert (out is X) == (dtype is not np.int64)
+    np.testing.assert_array_equal(out, expected)
+
+
+def test__transform_into__an_encoder_that_widens__falls_back() -> None:
+    """Only a one-to-one encoder is written column by column."""
+    X = np.array([[0, 1.5], [1, 2.5], [2, 3.5]], dtype=np.float32)
+    ct = EfficientColumnTransformer(
+        [("onehot", OneHotEncoder(sparse_output=False), [0])],
+        remainder=FunctionTransformer(),
+    )
+    ct.fit(X)
+
+    assert ct.transform_into(X.copy()) is None

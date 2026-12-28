@@ -21,6 +21,8 @@ from tabpfn.preprocessing.datamodel import (
 from tabpfn.preprocessing.pipeline_interface import (
     PreprocessingStep,
     PreprocessingStepResult,
+    SharedColumnsTable,
+    step_owns_input,
 )
 from tabpfn.preprocessing.steps.preprocessing_helpers import (
     EfficientColumnTransformer,
@@ -29,6 +31,21 @@ from tabpfn.utils import infer_random_state
 
 ONE_HOT_ENCODER_NAME = "one_hot_encoder"
 ORDINAL_ENCODER_NAME = "ordinal_encoder"
+
+
+def _column(X: np.ndarray | SharedColumnsTable, column: int) -> np.ndarray:
+    """Column `column` of `X`, as a 1-D array."""
+    if isinstance(X, SharedColumnsTable):
+        return np.asarray(X[:, [column]])[:, 0]
+    return X[:, column]
+
+
+def _writeable_column(X: np.ndarray | SharedColumnsTable, column: int) -> np.ndarray:
+    """Column `column` of an encoding's own output, as a view to write codes into."""
+    if isinstance(X, SharedColumnsTable):
+        return X.own_column(column)
+    return X[:, column]
+
 
 # Per-column ``Feature`` metadata carried onto columns that map 1:1 from input to
 # output. ``name`` and ``modality`` are excluded: the rebuilt output schema sets
@@ -211,6 +228,8 @@ class EncodeCategoricalFeaturesStep(PreprocessingStep):
     It will be updated in future versions.
     """
 
+    no_arithmetic = True
+
     def __init__(
         self,
         categorical_transform_name: str = "ordinal",
@@ -226,7 +245,7 @@ class EncodeCategoricalFeaturesStep(PreprocessingStep):
 
     def _get_transformer(
         self,
-        X: np.ndarray,
+        X: np.ndarray | SharedColumnsTable,
         categorical_features: list[int],
     ) -> tuple[ColumnTransformer | None, list[int]]:
         if self.categorical_transform_name.startswith("ordinal"):
@@ -236,18 +255,16 @@ class EncodeCategoricalFeaturesStep(PreprocessingStep):
                 name = name[len("_common_categories") :]
                 categorical_features = [
                     i
-                    for i, col in enumerate(X.T)
-                    if i in categorical_features
-                    and _get_least_common_category_count(col) >= 10
+                    for i in categorical_features
+                    if _get_least_common_category_count(_column(X, i)) >= 10
                 ]
             elif name.startswith("_very_common_categories"):
                 name = name[len("_very_common_categories") :]
                 categorical_features = [
                     i
-                    for i, col in enumerate(X.T)
-                    if i in categorical_features
-                    and _get_least_common_category_count(col) >= 10
-                    and len(np.unique(col)) < (len(X) // 10)  # type: ignore
+                    for i in categorical_features
+                    if _get_least_common_category_count(column := _column(X, i)) >= 10
+                    and len(np.unique(column)) < (len(X) // 10)
                 ]
 
             assert name in ("_shuffled", ""), (
@@ -384,6 +401,11 @@ class EncodeCategoricalFeaturesStep(PreprocessingStep):
         X: np.ndarray,
         feature_schema: FeatureSchema,
     ) -> tuple[np.ndarray, FeatureSchema]:
+        if isinstance(X, SharedColumnsTable) and self.categorical_transform_name == (
+            "onehot"
+        ):
+            # Onehot changes the number of columns, which a table cannot follow.
+            X = np.asarray(X)
         input_cat_features = feature_schema.indices_for(FeatureModality.CATEGORICAL)
         input_names = [f.name for f in feature_schema.features]
         n_input_features = X.shape[1]
@@ -402,7 +424,7 @@ class EncodeCategoricalFeaturesStep(PreprocessingStep):
 
         categorical_features = ct_cat_features
         if self.categorical_transform_name.startswith("ordinal"):
-            Xt = ct.fit_transform(X)
+            Xt = self._ordinal_fit_transform(ct, X)
             categorical_features = list(range(len(ct_cat_features)))
 
             self.random_mappings_ = {}
@@ -416,7 +438,7 @@ class EncodeCategoricalFeaturesStep(PreprocessingStep):
                     perm = rng.permutation(col_cats)
                     self.random_mappings_[col_ix] = perm
 
-                    Xcol: np.ndarray = Xt[:, col_ix]  # type: ignore
+                    Xcol = _writeable_column(Xt, col_ix)
                     not_nan_mask = ~np.isnan(Xcol)
                     Xcol[not_nan_mask] = perm[Xcol[not_nan_mask].astype(int)].astype(
                         Xcol.dtype,
@@ -450,6 +472,45 @@ class EncodeCategoricalFeaturesStep(PreprocessingStep):
             feature_schema, out, ct, n_input_features
         )
 
+    @staticmethod
+    def _ordinal_fit_transform(ct: ColumnTransformer, X: np.ndarray) -> np.ndarray:
+        """`ct.fit_transform(X)`: the encoded columns first, the rest after them.
+
+        The columns are moved and the codes written within `X`, or within a copy of it
+        when the pipeline does not hand `X` over, wherever its dtype holds them exactly.
+        """
+        if isinstance(X, SharedColumnsTable):
+            # `_get_transformer` builds an ordinal encoding as this transformer.
+            assert isinstance(ct, EfficientColumnTransformer)
+            return ct.fit_transform_shared(X)
+        if (
+            isinstance(ct, EfficientColumnTransformer)
+            and X.dtype.kind == "f"
+            and X.ndim == 2
+        ):
+            # A copy in `X`'s dtype, not `ct.fit_transform`'s float64 table.
+            out = ct.fit_transform_into(X, out=X if step_owns_input() else X.copy())
+            if out is not None:
+                return out
+        return ct.fit_transform(X)
+
+    @staticmethod
+    def _apply_transformer(ct: ColumnTransformer, X: np.ndarray) -> np.ndarray:
+        """`ct.transform(X)`, written as `_ordinal_fit_transform` writes its output."""
+        if isinstance(X, SharedColumnsTable):
+            # An encoding other than onehot is this transformer.
+            assert isinstance(ct, EfficientColumnTransformer)
+            return ct.transform_shared(X)
+        if (
+            isinstance(ct, EfficientColumnTransformer)
+            and X.dtype.kind == "f"
+            and X.ndim == 2
+        ):
+            out = ct.transform_into(X if step_owns_input() else X.copy())
+            if out is not None:
+                return out
+        return ct.transform(X)
+
     @override
     def fit_transform(
         self,
@@ -467,17 +528,23 @@ class EncodeCategoricalFeaturesStep(PreprocessingStep):
         if self.categorical_transformer_ is None:
             return X, None, None
 
+        ct = self.categorical_transformer_
+        if isinstance(X, SharedColumnsTable) and self.categorical_transform_name == (
+            "onehot"
+        ):
+            X = np.asarray(X)
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore", message=".*Found unknown categories in col.*"
             )  # These warnings are expected when transforming test data
-            transformed = self.categorical_transformer_.transform(X)
+            transformed = self._apply_transformer(ct, X)
         if self.categorical_transform_name.endswith("_shuffled"):
             for col, mapping in self.random_mappings_.items():
-                not_nan_mask = ~np.isnan(transformed[:, col])  # type: ignore
-                transformed[:, col][not_nan_mask] = mapping[
-                    transformed[:, col][not_nan_mask].astype(int)
-                ].astype(transformed[:, col].dtype)
+                values = _writeable_column(transformed, col)
+                not_nan_mask = ~np.isnan(values)
+                values[not_nan_mask] = mapping[values[not_nan_mask].astype(int)].astype(
+                    values.dtype
+                )
         return transformed, None, None  # type: ignore
 
     @override

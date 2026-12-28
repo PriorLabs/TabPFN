@@ -34,17 +34,25 @@ from sklearn.base import BaseEstimator, ClassifierMixin, check_is_fitted, clone
 from tqdm.auto import tqdm
 
 from tabpfn.base import (
+    GROUPED_PRESET,
     ModelSpecs,
+    clean_predict_input,
     create_inference_engine,
     determine_precision,
     estimator_to_device,
     expand_dates_and_text,
+    get_attention_readout,
     get_embeddings,
     initialize_model_variables_helper,
     reject_categoricals_for_differentiable_input,
     resolve_categorical_features_indices,
+    resolve_presets,
+    resolved_average_before_softmax,
     resolved_n_estimators,
     resolved_softmax_temperature,
+    transform_columns,
+    validate_additional_model_input,
+    validate_and_clean_fit_input,
 )
 from tabpfn.constants import (
     PROBABILITY_EPSILON_ROUND_ZERO,
@@ -70,7 +78,7 @@ from tabpfn.inference_tuning import (
     ClassifierTuningConfig,
     find_optimal_classification_thresholds,
     find_optimal_temperature,
-    get_tuning_splits,
+    get_tuning_split_indices,
     resolve_tuning_config,
 )
 from tabpfn.model_loading import (
@@ -85,34 +93,36 @@ from tabpfn.preprocessing import (
     FeatureSubsamplingMethod,
     PreprocessorConfig,
     SampleSubsamplingMethod,
-    clean_data,
     generate_classification_ensemble_configs,
 )
-from tabpfn.preprocessing.clean import clean_data_transform
 from tabpfn.preprocessing.datamodel import Feature, FeatureModality, FeatureSchema
 from tabpfn.preprocessing.datetimes import DateTransformer
 from tabpfn.preprocessing.ensemble import (
     TabPFNEnsemblePreprocessor,
     scale_n_estimators_for_feature_coverage,
 )
+from tabpfn.preprocessing.group_aggregates import GroupAggregator, pool_rows
 from tabpfn.preprocessing.group_ids import (
     GroupIdEncoder,
-    as_group_feature,
     reject_group_col,
 )
 from tabpfn.preprocessing.label_encoder import TabPFNLabelEncoder
-from tabpfn.preprocessing.modality_detection import detect_feature_modalities
+from tabpfn.preprocessing.row_weights import (
+    classes_with_zero_weight,
+    resolve_sample_weight_mode,
+    tuning_metric_row_weights,
+    validate_row_weights,
+)
 from tabpfn.preprocessing.text import TextTransformer
 from tabpfn.utils import (
     DevicesSpecification,
+    as_tensor_to_read,
     balance_probas_by_class_counts,
     convert_batch_of_cat_ix_to_schema,
     infer_random_state,
 )
 from tabpfn.validation import (
     check_input_shape_matches,
-    ensure_compatible_fit_inputs,
-    ensure_compatible_predict_input_sklearn,
     extract_input_shape,
     validate_dataset_size,
     validate_num_classes,
@@ -127,10 +137,15 @@ if TYPE_CHECKING:
     from tabpfn.architectures.interface import (
         Architecture,
         ArchitectureConfig,
+        AttentionReadout,
         PerformanceOptions,
     )
+    from tabpfn.architectures.kv_cache import KVCachePrecision
     from tabpfn.constants import MemorySavingMode
     from tabpfn.inference_config import InferenceConfig
+    from tabpfn.preprocessing.clean import ColumnRangeEncoders
+    from tabpfn.preprocessing.row_weights import SampleWeightMode
+    from tabpfn.preprocessing.source_decisions import SourceDecisions
     from tabpfn.preprocessing.steps.preprocessing_helpers import (
         OrderPreservingColumnTransformer,
     )
@@ -141,6 +156,9 @@ if TYPE_CHECKING:
         Tags = Any
 
 DEFAULT_CLASSIFICATION_EVAL_METRIC = ClassifierEvalMetrics.ACCURACY
+
+CLASSIFICATION_PRESETS: dict[str, dict[str, Any]] = {"grouped": GROUPED_PRESET}
+"""The named bundles of `inference_config` values that `presets` selects."""
 
 
 class TabPFNClassifier(ClassifierMixin, BaseEstimator):
@@ -221,8 +239,9 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
     label_encoder_: TabPFNLabelEncoder
     """The label encoder used to encode the target variable."""
 
-    ordinal_encoder_: OrderPreservingColumnTransformer
-    """The column transformer used to preprocess categorical data to be numeric."""
+    ordinal_encoder_: OrderPreservingColumnTransformer | ColumnRangeEncoders
+    """The fitted cleaning that makes categorical data numeric.
+    `clean_data_transform` applies it to predict input."""
 
     date_transformer_: DateTransformer
     """The transformer that converted every temporal column before validation."""
@@ -233,6 +252,10 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
     group_encoder_: GroupIdEncoder
     """The encoder that replaced the `group_col` columns with one categorical
     feature, holding the key-to-code mapping fitted on the training rows."""
+
+    group_aggregator_: GroupAggregator
+    """Appends the per-group aggregates (`APPEND_GROUP_AGGREGATES`) and decides
+    whether predictions are pooled per group (`POOL_GROUP_PREDICTIONS`)."""
 
     group_feature_index_: int | None
     """Where the encoded group feature sits in the cleaned input, or `None`
@@ -256,6 +279,10 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
     `softmax_temperature`, i.e. the one the checkpoint declares when no temperature
     tuning is done."""
 
+    average_before_softmax_: bool
+    """The resolved `average_before_softmax`, i.e. the one the checkpoint declares
+    unless it was overridden."""
+
     ensemble_configs_: list[ClassifierEnsembleConfig]
     """The ensemble configurations used during fit.
     Stored for reuse in prompt tuning."""
@@ -274,7 +301,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         group_col: str | list[str] | None = None,
         softmax_temperature: float | Literal["auto"] = "auto",
         balance_probabilities: bool = False,
-        average_before_softmax: bool = False,
+        average_before_softmax: bool | Literal["auto"] = "auto",
         model_path: str
         | Path
         | list[str]
@@ -294,11 +321,13 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         memory_saving_mode: MemorySavingMode = "auto",
         enable_torch_compile: bool = False,
         keep_cache_on_device: bool = True,
-        kv_cache_precision: Literal["auto", "int8", "fp8", "adaptive"] | None = None,
+        kv_cache_precision: KVCachePrecision | None = None,
+        kv_cache_on_host: bool | None = None,
         random_state: int | np.random.RandomState | np.random.Generator | None = 0,
         n_jobs: Annotated[int | None, deprecated("Use n_preprocessing_jobs")] = None,
         n_preprocessing_jobs: int = 1,
         inference_config: dict | InferenceConfig | None = None,
+        presets: str | Sequence[str] | None = None,
         differentiable_input: bool = False,
         eval_metric: str | ClassifierEvalMetrics | None = None,
         tuning_config: dict | ClassifierTuningConfig | None = None,
@@ -366,9 +395,13 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 The codes are fitted on the training rows alone, every group
                 keeping its own; a key `fit` did not see becomes a missing
                 value. When set, `fit` and `predict` take a DataFrame holding
-                those columns and raise `ValueError` otherwise.
+                those columns, without missing values, and raise `ValueError`
+                otherwise.
                 Combining it with `tuning_config`, `differentiable_input=True`
                 or `fit_from_preprocessed` raises `ValueError` too.
+
+                `APPEND_GROUP_AGGREGATES` and `POOL_GROUP_PREDICTIONS` in
+                `inference_config` add transductive modes for grouped data.
 
             softmax_temperature:
                 The temperature for the softmax function. This is used to control the
@@ -405,6 +438,12 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                   softmax.
                 - If `False`, the softmax function is applied to each set of logits.
                   Then, we average the resulting probabilities of each forward pass.
+                - If `"auto"` (the default), the value is taken from the checkpoint
+                  (`InferenceConfig.AVERAGE_BEFORE_SOFTMAX`), which is `False`
+                  unless the checkpoint sets it. Passing a bool overrides the
+                  checkpoint; it cannot be combined with an
+                  `AVERAGE_BEFORE_SOFTMAX` in `inference_config`, which is the other
+                  way of naming one.
 
             model_path:
                 The path to the TabPFN model file, i.e., the pre-trained weights.
@@ -539,13 +578,23 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 architecture default (`"int8"` when it can quantize, e.g. TabPFN-3,
                 else `"auto"`); `"int8"` quantizes the key-value cache to save
                 memory; `"fp8"` stores it as 8-bit floats instead (same size,
-                float rounding semantics; not supported on MPS);
+                float rounding semantics; not supported on MPS); `"int4"` stores
+                it at about 4.5 bits per number, where the architecture supports it
+                (not supported on MPS);
                 `"auto"` keeps the computed dtype; `"adaptive"` stores the cache
                 on the grid an attention backend already rounded the keys and
                 values to (one that declares `kv_grid_dtype` and took the call),
-                and as `"int8"` otherwise. Requesting a
-                quantized precision on an architecture that cannot quantize
-                warns and falls back to `"auto"`.
+                and as `"int8"` otherwise; on an architecture without it, as
+                `None`. Requesting another precision the architecture does not
+                support raises a `ValueError`.
+
+            kv_cache_on_host:
+                Only relevant when `fit_mode="fit_with_cache"`. Whether the
+                key-value cache keeps its keys and values in host memory, from
+                where a prediction copies to the inference device only what it
+                reads. `None` (default) lets the model architecture decide. An
+                architecture whose cache cannot be read from host memory ignores
+                this option.
 
             random_state:
                 Controls the randomness of the model. Pass an int for reproducible
@@ -565,6 +614,11 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                     much higher inference time). Likewise, for scikit-learn, consider
                     passing `USE_SKLEARN_16_DECIMAL_PRECISION=True` as kwarg.
 
+                    For TabPFN-3 and older models, disabling fingerprint features can
+                    improve reproduciblity between hardware versions
+                    (`inference_config={"FINGERPRINT_FEATURE": False}`).
+                    However, this can harm accuracy and calibration.
+
             n_jobs:
                 Deprecated, use `n_preprocessing_jobs` instead.
                 This parameter never had any effect.
@@ -576,6 +630,8 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 `n_estimators > 1`, the estimators are preprocessed on that many
                 threads, which speeds up the fit on large tables. Threads beyond
                 `n_estimators` are unused.
+                With `APPEND_GROUP_AGGREGATES`, the aggregates are also selected
+                on that many threads. `-1` uses all cores.
 
             inference_config:
                 For advanced users, additional advanced arguments that adjust the
@@ -588,6 +644,19 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 - If `InferenceConfig`, the object replaces the checkpoint's config
                   as a whole, so any field not set on it takes a class default
                   rather than the value the checkpoint declares. Deprecated.
+
+            presets:
+                Names of bundles of `inference_config` values, see
+                `CLASSIFICATION_PRESETS`. `None` uses the checkpoint's settings as
+                they are. The settings resolve in this order, a later one winning:
+                the checkpoint, the presets, then the keys of an
+                `inference_config` dict. Two presets that set one key to
+                different values raise. A preset never changes `tuning_config`.
+
+                - `"grouped"`: for `group_col` data, no effect without it. It sets
+                  `APPEND_GROUP_AGGREGATES=True` and
+                  `POOL_GROUP_PREDICTIONS="mean"`. Both are computed over the rows
+                  passed to predict, so predict all rows of a group in one call.
 
             differentiable_input:
                 If true, the preprocessing will be adapted to be end-to-end
@@ -633,8 +702,10 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         self.enable_torch_compile = enable_torch_compile
         self.keep_cache_on_device = keep_cache_on_device
         self.kv_cache_precision = kv_cache_precision
+        self.kv_cache_on_host = kv_cache_on_host
         self.random_state = random_state
         self.inference_config = inference_config
+        self.presets = presets
         self.differentiable_input = differentiable_input
 
         if n_jobs is not None:
@@ -763,7 +834,15 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         Returns:
             The determined byte_size.
         """
-        return initialize_model_variables_helper(self, self.estimator_type)
+        byte_size = initialize_model_variables_helper(self, self.estimator_type)
+        if self.presets is not None:
+            self.inference_config_ = dataclasses.replace(
+                self.inference_config_,
+                **resolve_presets(
+                    self.presets, self.inference_config, CLASSIFICATION_PRESETS
+                ),
+            )
+        return byte_size
 
     def _initialize_for_differentiable_input(
         self,
@@ -842,11 +921,35 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         y: YType,
         random_state: int | np.random.Generator,
     ) -> tuple[list[ClassifierEnsembleConfig], np.ndarray, np.ndarray]:
-        """Initialize the model for standard input."""
+        """Initialize the model for standard input.
+
+        The table is float64: the caller gets no decisions to pass to the ensemble.
+        """
+        ensemble_configs, X, y, _ = (
+            self._initialize_dataset_preprocessing_with_decisions(
+                X=X, y=y, random_state=random_state, may_cast_to_float32=False
+            )
+        )
+        return ensemble_configs, X, y
+
+    def _initialize_dataset_preprocessing_with_decisions(
+        self,
+        X: XType,
+        y: YType,
+        random_state: int | np.random.Generator,
+        *,
+        may_cast_to_float32: bool,
+    ) -> tuple[
+        list[ClassifierEnsembleConfig], np.ndarray, np.ndarray, SourceDecisions | None
+    ]:
+        """`_initialize_dataset_preprocessing`, and the decisions the ensemble takes
+        on the fit input before it is cast to float32.
+        """
         # feature_names_in_/n_features_in_ have to describe what the caller passed,
         # not the wider frame expansion can make of it, so they come off the raw
         # input here, before any conversion.
         self.feature_names_in_, self.n_features_in_ = extract_input_shape(X)
+        X_given = X
 
         categorical_indices = resolve_categorical_features_indices(
             X, self.categorical_features_indices
@@ -854,7 +957,8 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         # Before the expansion below, so each group key is read as the caller
         # passed it rather than as the features a date or text column becomes.
         self.group_encoder_ = GroupIdEncoder(group_col=self.group_col)
-        X = self.group_encoder_.fit_transform(X)
+        groups = self.group_encoder_.fit(X).row_groups(X)
+        X = self.group_encoder_.transform(X)
         categorical_indices = self.group_encoder_.output_indices(categorical_indices)
         X, date_transformer, text_transformer, feature_names, categorical_indices = (
             expand_dates_and_text(
@@ -863,43 +967,36 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 inference_config=self.inference_config_,
             )
         )
-
-        # Data validation and cleaning
-        X, y, original_y_name = ensure_compatible_fit_inputs(
-            X,
-            y,
-            estimator=self,
-            max_num_samples=self.inference_config_.MAX_NUMBER_OF_SAMPLES,
-            max_num_features=self.inference_config_.MAX_NUMBER_OF_FEATURES,
-            max_cpu_samples=self.inference_config_.MAX_CPU_SAMPLES,
-            ignore_pretraining_limits=self.ignore_pretraining_limits,
-            ensure_y_numeric=False,
-            devices=self.devices_,
+        self.group_aggregator_ = GroupAggregator(
+            append=self.inference_config_.APPEND_GROUP_AGGREGATES,
+            pool=self.inference_config_.POOL_GROUP_PREDICTIONS is not None,
+            n_jobs=self.n_preprocessing_jobs,
+            # float64 is needed, which MPS lacks; on CPU pandas is faster.
+            device=self.devices_[0]
+            if self.inference_config_.ENABLE_GPU_PREPROCESSING
+            and self.devices_[0].type == "cuda"
+            else None,
         )
-
-        feature_schema = detect_feature_modalities(
-            X=X,
-            feature_names=feature_names,
-            provided_categorical_indices=categorical_indices,
-            min_samples_for_inference=self.inference_config_.MIN_NUMBER_SAMPLES_FOR_CATEGORICAL_INFERENCE,
-            max_unique_for_category=self.inference_config_.MAX_UNIQUE_FOR_CATEGORICAL_FEATURES,
-            min_unique_for_numerical=self.inference_config_.MIN_UNIQUE_FOR_NUMERICAL_FEATURES,
-            min_cardinality_for_text=self.inference_config_.MIN_CARDINALITY_FOR_TEXT,
+        X = self.group_aggregator_.fit_transform(
+            X, y, groups, exclude=self.group_encoder_.feature_name_
         )
-        # Numerical through cleaning, so neither the ordinal encoder nor the
-        # constant-column restore rewrites an unseen group's NaN; categorical
-        # after it, whatever the number of groups.
+        if feature_names is not None:
+            feature_names = [*feature_names, *self.group_aggregator_.names_]
+
         self.group_feature_index_ = self.group_encoder_.feature_index(feature_names)
-        feature_schema = as_group_feature(
-            feature_schema, self.group_feature_index_, FeatureModality.NUMERICAL
-        )
-        X, ordinal_encoder, feature_schema = clean_data(
-            X=X,
-            feature_schema=feature_schema,
-            passthrough_inf=self.get_inference_config().PASSTHROUGH_INF,
-        )
-        feature_schema = as_group_feature(
-            feature_schema, self.group_feature_index_, FeatureModality.CATEGORICAL
+        X, y, original_y_name, feature_schema, ordinal_encoder, decisions = (
+            validate_and_clean_fit_input(
+                self,
+                X,
+                y,
+                X_given=X_given,
+                feature_names=feature_names,
+                categorical_indices=categorical_indices,
+                group_feature_index=self.group_feature_index_,
+                ensure_y_numeric=False,
+                random_state=random_state,
+                may_cast_to_float32=may_cast_to_float32,
+            )
         )
         self.inferred_feature_schema_ = feature_schema
         self.ordinal_encoder_ = ordinal_encoder
@@ -942,7 +1039,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         )
         assert len(ensemble_configs) == self.n_estimators_
 
-        return ensemble_configs, X, y
+        return ensemble_configs, X, y, decisions
 
     def _compute_downsample_correction(self, *, y_encoded: np.ndarray) -> None:
         """Set `downsample_correction_weights_` from the fitted row sampler.
@@ -967,6 +1064,31 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         self.downsample_correction_weights_ = downsample_class_weights(
             train_counts, context_prior
         )
+
+    def _resolve_row_weights(
+        self,
+        sample_weight: npt.ArrayLike | None,
+        label_reliability: npt.ArrayLike | None,
+        *,
+        y: np.ndarray,
+    ) -> tuple[np.ndarray | None, SampleWeightMode | None]:
+        """Validate the per-row weights of `fit` against `y` and the models."""
+        if sample_weight is None and label_reliability is None:
+            return None, None
+        mode = resolve_sample_weight_mode(
+            self.models_,
+            self.inference_config_.SAMPLE_WEIGHT_MODE,
+            uses_label_reliability=label_reliability is not None,
+            task_type="multiclass",
+        )
+        row_weights = validate_row_weights(
+            sample_weight,
+            label_reliability,
+            n_samples=len(y),
+            y_encoded=y,
+            classes=self.classes_,
+        )
+        return row_weights, mode
 
     def _uses_majority_downsample(self) -> bool:
         """Whether the configured row sampler is majority downsampling."""
@@ -1008,12 +1130,37 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         return TabPFNClassifier(**params)
 
     @config_context(transform_output="default")  # type: ignore
-    def fit(self, X: XType, y: YType) -> Self:
+    def fit(
+        self,
+        X: XType,
+        y: YType,
+        sample_weight: npt.ArrayLike | None = None,
+        label_reliability: npt.ArrayLike | None = None,
+        additional_model_input: Any = None,
+    ) -> Self:
         """Fit the model.
 
         Args:
             X: The input data.
             y: The target variable.
+            sample_weight: Experimental. One non-negative weight per training row,
+                roughly saying how many rows it stands for. Only relative values
+                matter: scaling every weight changes nothing, and a weight of 2
+                is not the same as the row appearing twice. Rows with weight 0
+                stay in the context. Raises unless the model supports per-row
+                weights, see `InferenceConfig.SAMPLE_WEIGHT_MODE`.
+            label_reliability: Experimental. One value in [0, 1] per training row:
+                how much to trust that row's label, from 1 (known to be right)
+                to 0 (carries no information). Not a class probability or a
+                soft label. Raises unless the model supports
+                `SAMPLE_WEIGHT_MODE="learned"`.
+            additional_model_input: Experimental. Additional input the model can
+                use if its architecture supports it, passed unchanged. Raises
+                if the architecture does not, or with `tuning_config`.
+
+        With `tuning_config`, each tuning fold is fit with the weights of its
+        rows, and a holdout row counts in the tuned metric in proportion to
+        `sample_weight * label_reliability`.
 
         Returns:
             self
@@ -1036,10 +1183,17 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
 
         static_seed, _ = infer_random_state(self.random_state)
         byte_size = self._initialize_model_variables()
-        ensemble_configs, X, y = self._initialize_dataset_preprocessing(
-            X=X, y=y, random_state=static_seed
+        ensemble_configs, X, y, source_decisions = (
+            self._initialize_dataset_preprocessing_with_decisions(
+                X=X, y=y, random_state=static_seed, may_cast_to_float32=True
+            )
         )
         self.ensemble_configs_ = ensemble_configs
+        row_weights, sample_weight_mode = self._resolve_row_weights(
+            sample_weight, label_reliability, y=y
+        )
+        if additional_model_input is not None:
+            validate_additional_model_input(self.models_, self.tuning_config)
 
         self.ensemble_preprocessor_ = TabPFNEnsemblePreprocessor(
             configs=ensemble_configs,
@@ -1063,12 +1217,18 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
             X_train=X,
             y_train=y,
             task_type=self.estimator_type,
+            row_weights=row_weights,
+            sample_weight_mode=sample_weight_mode,
+            additional_model_input=additional_model_input,
+            source_decisions=source_decisions,
         )
 
         # Needs the row sampler's context prior, and must precede the tuning
         # step so calibration and thresholds see the corrected probabilities.
         self._compute_downsample_correction(y_encoded=y)
-        self._maybe_calibrate_temperature_and_tune_decision_thresholds(X=X, y=y)
+        self._maybe_calibrate_temperature_and_tune_decision_thresholds(
+            X=X, y=y, sample_weight=sample_weight, label_reliability=label_reliability
+        )
 
         self.executor_ = create_inference_engine(
             fit_mode=self.fit_mode,
@@ -1086,6 +1246,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
             inference_mode=True,
             keep_cache_on_device=self.keep_cache_on_device,
             kv_cache_precision=self.kv_cache_precision,
+            kv_cache_on_host=self.kv_cache_on_host,
         )
 
         return self
@@ -1328,17 +1489,8 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
             # (_raw_predict) before the per-member preprocessors run, so non-numeric
             # inputs (DataFrames, categoricals, NaNs) are handled identically.
             check_input_shape_matches(X_test, estimator=worker)
-            X_test = worker.group_encoder_.transform(X_test)  # noqa: PLW2901
-            X_test = worker.date_transformer_.transform(X_test)  # noqa: PLW2901
-            X_test = worker.text_transformer_.transform(X_test)  # noqa: PLW2901
-            X_test = ensure_compatible_predict_input_sklearn(X_test, worker)  # noqa: PLW2901
-            X_test = clean_data_transform(  # noqa: PLW2901
-                X_test,
-                cat_indices=worker.inferred_feature_schema_.indices_for(
-                    FeatureModality.CATEGORICAL
-                ),
-                ord_encoder=getattr(worker, "ordinal_encoder_", None),
-            )
+            X_test, _ = transform_columns(worker, X_test)  # noqa: PLW2901
+            X_test = clean_predict_input(worker, X_test)  # noqa: PLW2901
             members = worker.executor_.ensemble_members
             x_context, x_query, cat_indices = [], [], []
             y_context = [
@@ -1347,8 +1499,10 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
             ]
             device = worker.devices_[0]
             for member in members:
-                x_tr = torch.as_tensor(np.asarray(member.X_train), dtype=torch.float32)
-                x_te = torch.as_tensor(
+                x_tr = as_tensor_to_read(
+                    np.asarray(member.X_train), dtype=torch.float32
+                )
+                x_te = as_tensor_to_read(
                     np.asarray(member.transform_X_test(X_test)), dtype=torch.float32
                 )
                 full, schema = _maybe_run_gpu_preprocessing(
@@ -1479,10 +1633,12 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
 
         return self
 
-    def _maybe_calibrate_temperature_and_tune_decision_thresholds(
+    def _maybe_calibrate_temperature_and_tune_decision_thresholds(  # noqa: C901
         self,
         X: XType,
         y: YType,
+        sample_weight: npt.ArrayLike | None,
+        label_reliability: npt.ArrayLike | None,
     ) -> None:
         """If this class was initialized with a 'tuning_config', calibrate and tune.
 
@@ -1490,6 +1646,9 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         softmax temperature and tunes the decision thresholds as per the tuning
         configuration. Results are stored in the 'tuned_classification_thresholds_' and
         'softmax_temperature_' attributes.
+
+        `sample_weight` and `label_reliability` are the validated arguments of
+        `fit`, aligned with the rows of `X`.
         """
         assert self.eval_metric_ is not None
 
@@ -1561,13 +1720,24 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 "tune_decision_thresholds=False."
             )
 
-        holdout_raw_logits, holdout_y_true, holdout_weights = (
-            self._compute_holdout_validation_data(
-                X=X,
-                y=y,
-                holdout_frac=float(tuning_config_resolved.tuning_holdout_frac),
-                n_folds=int(tuning_config_resolved.tuning_n_folds),
+        holdout = self._compute_holdout_validation_data(
+            X=X,
+            y=y,
+            holdout_frac=float(tuning_config_resolved.tuning_holdout_frac),
+            n_folds=int(tuning_config_resolved.tuning_n_folds),
+            sample_weight=sample_weight,
+            label_reliability=label_reliability,
+        )
+        if holdout is None:
+            warnings.warn(
+                "Tuning was skipped: in every tuning fold, a class had only "
+                "training rows with `sample_weight` 0.",
+                UserWarning,
+                stacklevel=2,
             )
+            return
+        holdout_raw_logits, holdout_y_true, holdout_weights, holdout_row_weights = (
+            holdout
         )
 
         # WARNING: ensure the calibration happens before threshold tuning!
@@ -1576,6 +1746,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 holdout_raw_logits=holdout_raw_logits,
                 holdout_y_true=holdout_y_true,
                 holdout_correction_weights=holdout_weights,
+                holdout_row_weights=holdout_row_weights,
             )
             # The calibrated temperature is fitted on this dataset and replaces
             # whatever the checkpoint declared.
@@ -1597,6 +1768,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 y_true=holdout_y_true,
                 y_pred_probas=holdout_probas,
                 n_classes=self.n_classes_,
+                sample_weight=holdout_row_weights,
             )
             self.tuned_classification_thresholds_ = tuned_classification_thresholds
 
@@ -1606,11 +1778,17 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         y: YType,
         holdout_frac: float,
         n_folds: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        sample_weight: npt.ArrayLike | None = None,
+        label_reliability: npt.ArrayLike | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None] | None:
         """Compute holdout validation data.
 
+        Each fold is fit with the `sample_weight` and `label_reliability` of its
+        training rows. A fold is skipped when a class has only training rows
+        with `sample_weight` 0, because its classifier cannot be fit.
+
         Returns:
-            tuple[np.ndarray, np.ndarray, np.ndarray]:
+            `None` when every fold was skipped, otherwise a tuple of:
                 - holdout_raw_logits: Array of holdout raw logits
                     (shape `[n_estimators, n_holdout_samples, n_classes]`).
                 - holdout_y_true: Array of holdout y true labels
@@ -1623,21 +1801,44 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                     small to be subsampled applies no correction at all. Such
                     rows carry weight one; the array is always explicit so that
                     tuning never falls back to the full model's weights.
+                - holdout_row_weights: The weight of each holdout row in the
+                    tuned metric (shape `[n_holdout_samples]`),
+                    `sample_weight * label_reliability`, or `None` when
+                    neither was given.
         """
-        splits = get_tuning_splits(
-            X=copy.deepcopy(X),
-            y=copy.deepcopy(y),
+        X = copy.deepcopy(X)
+        y = copy.deepcopy(y)
+        split_indices = get_tuning_split_indices(
+            X=X,
+            y=y,
             holdout_frac=holdout_frac,
             random_state=self.random_state,
             n_splits=n_folds,
+            task_type="classifier",
         )
+        if sample_weight is not None:
+            sample_weight = np.asarray(sample_weight, dtype=np.float64)
+        if label_reliability is not None:
+            label_reliability = np.asarray(label_reliability, dtype=np.float64)
+        row_weights = tuning_metric_row_weights(sample_weight, label_reliability)
 
         holdout_raw_logits = []
-        holdout_y_true = []
+        holdout_indices_kept: list[np.ndarray] = []
         holdout_weights: list[np.ndarray] = []
         # suffixes: Nt=num_train_samples, F=num_features, Nh=num_holdout_samples
-        for X_train_NtF, X_holdout_NhF, y_train_Nt, y_holdout_Nh in splits:
-            holdout_y_true.append(y_holdout_Nh)
+        for train_indices, holdout_indices in split_indices:
+            X_train_NtF, y_train_Nt = X[train_indices], y[train_indices]
+            X_holdout_NhF, y_holdout_Nh = X[holdout_indices], y[holdout_indices]
+            fit_kwargs: dict[str, np.ndarray] = {}
+            if sample_weight is not None:
+                fit_kwargs["sample_weight"] = sample_weight[train_indices]
+                if len(
+                    classes_with_zero_weight(fit_kwargs["sample_weight"], y_train_Nt)
+                ):
+                    continue
+            if label_reliability is not None:
+                fit_kwargs["label_reliability"] = label_reliability[train_indices]
+            holdout_indices_kept.append(holdout_indices)
             calibration_classifier = self._get_tuning_classifier()
             with warnings.catch_warnings():
                 # Filter expected warnings during tuning
@@ -1646,7 +1847,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                     message=".*haven't specified any tuning configuration*",
                     category=UserWarning,
                 )
-                calibration_classifier.fit(X_train_NtF, y_train_Nt)
+                calibration_classifier.fit(X_train_NtF, y_train_Nt, **fit_kwargs)
 
             # E=num estimators, Nh=num holdout samples, C=num classes
             raw_logits_ENhC = calibration_classifier.predict_raw_logits(X=X_holdout_NhF)
@@ -1658,10 +1859,17 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 np.broadcast_to(fold_weights, (len(y_holdout_Nh), self.n_classes_))
             )
 
+        if not holdout_raw_logits:
+            return None
         holdout_raw_logits_all = np.concatenate(holdout_raw_logits, axis=1)
-        holdout_y_true__all = np.concatenate(holdout_y_true, axis=0)
         holdout_weights_all = np.concatenate(holdout_weights, axis=0)
-        return holdout_raw_logits_all, holdout_y_true__all, holdout_weights_all
+        kept = np.concatenate(holdout_indices_kept)
+        return (
+            holdout_raw_logits_all,
+            y[kept],
+            holdout_weights_all,
+            None if row_weights is None else row_weights[kept],
+        )
 
     def _raw_predict(
         self,
@@ -1690,20 +1898,11 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         """
         check_is_fitted(self)
 
+        groups = None
         if not self.differentiable_input:
             check_input_shape_matches(X, estimator=self)
-            X = self.group_encoder_.transform(X)
-            X = self.date_transformer_.transform(X)
-            X = self.text_transformer_.transform(X)
-            X = ensure_compatible_predict_input_sklearn(X, self)
-            X = clean_data_transform(
-                X,
-                cat_indices=self.inferred_feature_schema_.indices_for(
-                    FeatureModality.CATEGORICAL
-                ),
-                ord_encoder=getattr(self, "ordinal_encoder_", None),
-                passthrough_inf=self.get_inference_config().PASSTHROUGH_INF,
-            )
+            X, groups = transform_columns(self, X)
+            X = clean_predict_input(self, X)
 
         with handle_oom_errors(
             self.devices_,
@@ -1711,12 +1910,18 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
             model_type="classifier",
             n_train_samples=getattr(self, "n_train_samples_", None),
         ):
-            return self.forward(
+            output = self.forward(
                 X,
                 use_inference_mode=True,
                 return_logits=return_logits,
                 return_raw_logits=return_raw_logits,
             )
+        return pool_rows(
+            output,
+            groups,
+            logits=return_logits or return_raw_logits,
+            geometric=self.inference_config_.POOL_GROUP_PREDICTIONS == "geometric_mean",
+        )
 
     def predict(self, X: XType) -> np.ndarray:
         """Predict the class labels for the provided input samples.
@@ -1815,8 +2020,11 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
         holdout_raw_logits: np.ndarray,
         holdout_y_true: np.ndarray,
         holdout_correction_weights: np.ndarray,
+        holdout_row_weights: np.ndarray | None,
     ) -> float:
         """Calibrate temperature based on the holdout logits and true labels.
+
+        `holdout_row_weights` weights each holdout row in the log loss.
 
         `holdout_correction_weights` are the per-sample downsampling correction
         weights of the folds that produced the logits (ones where a fold applied
@@ -1832,7 +2040,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 self.logits_to_probabilities(
                     raw_logits=raw_logits,
                     softmax_temperature=softmax_temperature,
-                    average_before_softmax=self.average_before_softmax,
+                    average_before_softmax=resolved_average_before_softmax(self),
                     downsample_correction_weights=holdout_correction_weights,
                     balance_probabilities=self.balance_probabilities,
                 )
@@ -1847,6 +2055,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
             y_true=holdout_y_true,
             logits_to_probabilities_fn=logits_to_probabilities_fn,
             current_default_temperature=self.softmax_temperature_,
+            sample_weight=holdout_row_weights,
         )
 
     def _maybe_reweight_probas(self, probas: np.ndarray) -> np.ndarray:
@@ -1930,7 +2139,7 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
             else softmax_temperature
         )
         use_average_before_softmax = (
-            self.average_before_softmax
+            resolved_average_before_softmax(self)
             if average_before_softmax is None
             else average_before_softmax
         )
@@ -2174,6 +2383,40 @@ class TabPFNClassifier(ClassifierMixin, BaseEstimator):
                 The computed embeddings for each fitted estimator.
         """
         return get_embeddings(self, X, data_source)
+
+    def get_attention_readout(
+        self,
+        X: XType,
+        layer: AttentionReadout = "decoder",
+        *,
+        average_over_estimators: bool = True,
+    ) -> np.ndarray:
+        """Get the attention each test row in ``X`` pays to the training rows.
+
+        Supported for TabPFN v3 and v3.5 checkpoints. See
+        :func:`tabpfn.base.get_attention_readout`.
+
+        Args:
+            X : XType
+                The test rows.
+            layer : {"decoder", "last_icl"}, default="decoder"
+                ``"decoder"`` reads the decoder head, whose weights are the class
+                vote: summing a test row's weights per training label gives the
+                vote that ``predict_proba`` is computed from. ``"last_icl"`` reads
+                the last in-context-learning attention layer, the same layer as
+                :meth:`TabPFNRegressor.get_attention_readout`.
+            average_over_estimators : bool, default=True
+                Average over the ensemble members, or keep one matrix per member.
+
+        Returns:
+            np.ndarray
+                Shape ``(n_test, n_train)``, or ``(n_estimators, n_test, n_train)``
+                when ``average_over_estimators`` is False. Columns follow the rows
+                passed to ``fit``; each member's weights sum to 1 per test row.
+        """
+        return get_attention_readout(
+            self, X, layer, average_over_estimators=average_over_estimators
+        )
 
     def save_fit_state(self, path: Path | str) -> None:
         """Save a fitted classifier, light wrapper around save_fitted_tabpfn_model."""

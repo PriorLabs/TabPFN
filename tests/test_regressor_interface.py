@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import itertools
 import os
@@ -10,16 +11,19 @@ import warnings
 from collections.abc import Callable
 from fractions import Fraction
 from functools import partial
+from pathlib import Path
 from typing import Any, Literal
 from unittest import mock
 
 import numpy as np
+import pandas as pd
 import pytest
 import sklearn.base
 import sklearn.datasets
 import torch
 from sklearn import config_context
 from sklearn.base import check_is_fitted
+from sklearn.exceptions import NotFittedError
 from sklearn.metrics import r2_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -30,18 +34,26 @@ import tabpfn.regressor as regressor_module
 from tabpfn import TabPFNRegressor
 from tabpfn.architectures import tabpfn_v2_5
 from tabpfn.architectures.shared.bar_distribution import FullSupportBarDistribution
-from tabpfn.base import ModelSpecs, initialize_tabpfn_model
+from tabpfn.base import (
+    ModelSpecs,
+    initialize_tabpfn_model,
+    resolved_average_before_softmax,
+)
 from tabpfn.constants import ModelVersion
+from tabpfn.errors import TabPFNValidationError
 from tabpfn.inference import InferenceEngineBatchedNoPreprocessing
 from tabpfn.inference_config import InferenceConfig
 from tabpfn.inference_tuning import (
     MIN_NUM_SAMPLES_RECOMMENDED_FOR_TUNING,
     RegressorEvalMetrics,
     RegressorTuningConfig,
+    find_mean_calibration_scale,
+    get_tuning_split_indices,
     get_tuning_temperatures,
 )
 from tabpfn.model_loading import ModelSource, prepend_cache_path
 from tabpfn.preprocessing import PreprocessorConfig
+from tabpfn.preprocessing.clean import overwrite_fit_input
 from tabpfn.settings import settings
 from tabpfn.utils import infer_devices
 from tabpfn.validation import ensure_compatible_predict_input_sklearn
@@ -473,7 +485,12 @@ def test_multiple_models_predict_different_results(
     assert not np.all(single_model_pred == single_model_pred[0:1]), (
         "Predictions are identical for all samples, indicating trivial output"
     )
-    assert np.all(single_model_pred == two_identical_models_pred)
+    # Not exact: on the macOS 26 CI runner's virtual GPU, MPS results can differ
+    # in the last float32 bit depending on what ran earlier in the process. That
+    # error scales with the target's spread, not with each prediction.
+    np.testing.assert_allclose(
+        two_identical_models_pred, single_model_pred, rtol=0, atol=1e-6 * np.std(y)
+    )
     assert not np.all(single_model_pred == two_different_models_pred)
 
 
@@ -486,6 +503,12 @@ def test_sklearn_compatible_estimator(
     _auto_devices = infer_devices(devices="auto")
     if any(device.type == "mps" for device in _auto_devices):
         pytest.skip("MPS does not support float64, which is required for this check.")
+
+    if "sample_weight" in check.func.__name__:  # type: ignore
+        pytest.skip(
+            "The default checkpoint takes no `sample_weight`, so `fit` raises; "
+            "see tests/test_row_weights.py."
+        )
 
     if check.func.__name__ in (  # type: ignore
         "check_methods_subset_invariance",
@@ -626,6 +649,7 @@ class ModelWrapper(nn.Module):
 
 
 # WARNING: unstable for scipy<1.11.0
+@pytest.mark.cpu_only
 @pytest.mark.filterwarnings("ignore::torch.jit.TracerWarning")
 def test_onnx_exportable_cpu(X_y: tuple[np.ndarray, np.ndarray]) -> None:
     if os.name == "nt":
@@ -1420,6 +1444,7 @@ def test__predict_batched__matches_per_dataset(device: str) -> None:
             np.testing.assert_allclose(bq, rq, atol=atol)
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__full_output_uses_per_dataset_criterion() -> None:
     """output_type="full" returns each dataset's own raw-space bar distribution.
 
@@ -1462,6 +1487,7 @@ def test__predict_batched__full_output_uses_per_dataset_criterion() -> None:
         )
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__uses_fitted_target_transforms() -> None:
     """The border mapping must read the members' configs, not ensemble_configs_.
 
@@ -1496,6 +1522,7 @@ def test__predict_batched__uses_fitted_target_transforms() -> None:
         np.testing.assert_allclose(batched[i], ref.predict(X_tests[i]), atol=1e-4)
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__datasets_with_different_target_scales() -> None:
     """Each dataset's borders must be mapped back in its own target frame.
 
@@ -1686,6 +1713,7 @@ def test__fit__none_preset_is_resolved_to_no_transform() -> None:
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("transform", ["1_plus_log", "log", "safepower"])
 def test__predict__target_transform__predictions_are_finite_and_accurate(
     transform: str,
@@ -1706,6 +1734,294 @@ def test__predict__target_transform__predictions_are_finite_and_accurate(
 
     assert np.isfinite(pred).all()
     assert r2_score(y_test, pred) > 0.7
+
+
+def _zero_inflated_regression_data() -> tuple[np.ndarray, np.ndarray]:
+    r = np.random.RandomState(0)
+    X = r.randn(300, 3)
+    y = np.where(X[:, 0] < 0.5, 0.0, np.exp(4.0 + X[:, 1] + 0.3 * r.randn(300)))
+    return X, y
+
+
+@pytest.mark.parametrize(
+    "transform", ["log_quantile_gap", "log_fixed_atom", "log1p_target"]
+)
+def test__fit__zero_inflated_transform__sees_the_raw_target(transform: str) -> None:
+    """The transform must find the exact zeros of the raw target, not a z-score."""
+    X, y = _zero_inflated_regression_data()
+    y = 1e3 * y
+    reg = TabPFNRegressor(
+        n_estimators=1,
+        device="cpu",
+        random_state=42,
+        inference_config={
+            "REGRESSION_Y_PREPROCESS_TRANSFORMS": (transform,),
+        },
+    )
+    reg.fit(X, y)
+
+    logs = np.log(y[y > 0])
+    if transform == "log1p_target":
+        t = np.log1p(y)
+        expected = (t - t.mean()) / t.std()
+    elif transform == "log_quantile_gap":
+        t = np.where(y > 0, np.log(np.where(y > 0, y, 1.0)), 0.0)
+        t[y == 0] = np.quantile(logs, 0.01) - logs.std()
+        expected = (t - t.mean()) / t.std()
+    else:
+        t = (np.log(np.where(y > 0, y, 1.0)) - logs.mean()) / logs.std()
+        expected = np.where(y > 0, np.maximum(t, -3.5), -4.0)
+    member_y = np.asarray(reg.executor_.ensemble_members[0].y_train)
+
+    np.testing.assert_allclose(member_y, expected, rtol=1e-8)
+    zero_code = member_y[y == 0][0]
+    assert (member_y == zero_code).mean() == (y == 0).mean()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "transform", ["log_quantile_gap", "log_fixed_atom", "log1p_target"]
+)
+def test__predict__zero_inflated_transform__members_decode_low_borders_to_zero(
+    transform: str,
+) -> None:
+    """Each member's low borders decode to exactly raw 0.
+
+    Only the outer border lies below 0: the border repair widens the collapsed
+    outer bucket.
+    """
+    X, y = _zero_inflated_regression_data()
+    reg = TabPFNRegressor(
+        n_estimators=2,
+        device="cpu",
+        inference_precision=torch.float32,
+        random_state=42,
+        inference_config={"REGRESSION_Y_PREPROCESS_TRANSFORMS": (transform,)},
+    )
+    reg.fit(X[:200], y[:200])
+    _, _, member_borders = reg.forward(X[200:], use_inference_mode=True)
+
+    for borders in member_borders:
+        zero = np.asarray(-reg.y_train_mean_ / reg.y_train_std_, borders.dtype)
+        assert borders[1] == borders[2] == zero
+        assert borders[1:].min() == zero
+        assert borders[0] < zero
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "transform", ["log_quantile_gap", "log_fixed_atom", "log1p_target"]
+)
+def test__predict__nonnegative_and_capped__outputs_are_nonnegative(
+    transform: str,
+) -> None:
+    """The grid bucket that holds 0 and every bucket below it are read at 0."""
+    X, y = _zero_inflated_regression_data()
+    reg = TabPFNRegressor(
+        n_estimators=2,
+        device="cpu",
+        inference_precision=torch.float32,
+        random_state=42,
+        inference_config={
+            "REGRESSION_Y_PREPROCESS_TRANSFORMS": (transform,),
+            "REGRESSION_READOUT": "nonnegative_and_capped",
+        },
+    )
+    reg.fit(X[:200], y[:200])
+    full = reg.predict(X[200:], output_type="full")
+
+    for output in (full["mean"], full["median"], full["mode"], *full["quantiles"]):
+        assert output.min() >= 0
+    assert (full["quantiles"][0] == 0).any()
+
+
+# Buckets [-3, -2] and [3, 4] are the half-normal tails; [-0.5, 1.5] holds 0.
+_SMALL_GRID = FullSupportBarDistribution(
+    torch.tensor([-3.0, -2.0, -0.5, 1.5, 2.0, 3.0, 4.0], dtype=torch.float64)
+)
+
+
+def _small_grid_output(
+    probs: torch.Tensor, output_type: str, truncate_above: float | None
+) -> typing.Any:
+    return regressor_module._logits_to_output(
+        output_type=output_type,
+        logits=probs.log(),
+        znorm_space_bardist=_SMALL_GRID,
+        y_mean=0.0,
+        y_std=1.0,
+        quantiles=[0.25, 0.75],
+        truncate_above=truncate_above,
+    )
+
+
+def test__logits_to_output__truncated__reads_the_zero_bucket_at_zero() -> None:
+    # Rows: all mass in the bucket that holds 0; half there, half in [2, 3]; a
+    # quarter each in the two buckets below it, half in [2, 3].
+    probs = torch.zeros(3, 6, dtype=torch.float64)
+    probs[0, 2] = 1.0
+    probs[1, 2] = probs[1, 4] = 0.5
+    probs[2, 0] = probs[2, 1] = 0.25
+    probs[2, 4] = 0.5
+
+    def output(output_type: str, truncate_above: float | None = 10.0) -> typing.Any:
+        # Nothing on the grid lies above 10, so only the read at 0 acts.
+        return _small_grid_output(probs, output_type, truncate_above)
+
+    np.testing.assert_allclose(output("mean", None)[:2], [0.5, 1.5])
+    np.testing.assert_allclose(output("mean"), [0.0, 1.25, 1.25])
+    np.testing.assert_array_equal(output("median"), [0.0, 0.0, 0.0])
+    low, high = output("quantiles")
+    np.testing.assert_array_equal(low, [0.0, 0.0, 0.0])
+    np.testing.assert_allclose(high, [0.0, 2.5, 2.5])
+    np.testing.assert_array_equal(output("mode"), [0.0, 2.5, 2.5])
+
+
+def test__logits_to_output__truncated__drops_the_mass_above_truncate_above() -> None:
+    # Rows: a quarter below 0, a quarter in the bucket that holds 0, half in the
+    # tail above 3; half in [1.5, 2], half in [2, 3], which holds 2.5.
+    probs = torch.zeros(2, 6, dtype=torch.float64)
+    probs[0, 1] = probs[0, 2] = 0.25
+    probs[0, 5] = 0.5
+    probs[1, 3] = probs[1, 4] = 0.5
+
+    # Row 0: the mass above 3 is dropped, and the rest reads at 0. Row 1: the
+    # bucket [2, 3] holds 2.5 and is kept whole.
+    np.testing.assert_allclose(
+        _small_grid_output(probs, "mean", 2.5), [0.0, (1.75 + 2.5) / 2]
+    )
+    _, high = _small_grid_output(probs, "quantiles", 2.5)
+    np.testing.assert_allclose(high, [0.0, 2.5])
+    _, high_untruncated = _small_grid_output(probs, "quantiles", None)
+    assert high_untruncated[0] > 3.0
+
+
+def test__logits_to_output__truncated__grid_above_zero__reads_nothing_at_zero() -> None:
+    """With every raw border above 0, the left tail is not read at 0."""
+    probs = torch.full((1, 6), 1 / 6, dtype=torch.float64)
+
+    def output(output_type: str, truncate_above: float | None) -> typing.Any:
+        # The raw borders run from 7 to 14, so nothing on the grid is capped.
+        return regressor_module._logits_to_output(
+            output_type=output_type,
+            logits=probs.log(),
+            znorm_space_bardist=_SMALL_GRID,
+            y_mean=10.0,
+            y_std=1.0,
+            quantiles=[0.05, 0.5],
+            truncate_above=truncate_above,
+        )
+
+    low, _ = output("quantiles", 100.0)
+    assert 0.0 < low[0] < 7.0
+    np.testing.assert_allclose(low, output("quantiles", None)[0])
+    np.testing.assert_allclose(output("mean", 100.0), output("mean", None))
+
+
+@pytest.mark.parametrize(("truncate_above", "expected"), [(2.5, 3.0), (3.5, np.inf)])
+def test__logits_to_output__truncated__quantile_one_is_the_last_kept_border(
+    truncate_above: float, expected: float
+) -> None:
+    """Capped below the tail bucket, the quantile 1 is the last kept border."""
+    probs = torch.full((1, 6), 1 / 6, dtype=torch.float64)
+
+    (top,) = regressor_module._logits_to_output(
+        output_type="quantiles",
+        logits=probs.log(),
+        znorm_space_bardist=_SMALL_GRID,
+        y_mean=0.0,
+        y_std=1.0,
+        quantiles=[1.0],
+        truncate_above=truncate_above,
+    )
+
+    np.testing.assert_array_equal(top, [expected])
+
+
+@pytest.mark.cpu_only
+def test__predict__nonnegative_and_capped__reads_every_output_truncated() -> None:
+    X, y = _zero_inflated_regression_data()
+    config = {"REGRESSION_Y_PREPROCESS_TRANSFORMS": (None,)}
+    kwargs = {"n_estimators": 2, "device": "cpu", "random_state": 42}
+    reg = TabPFNRegressor(
+        **kwargs,
+        inference_config={**config, "REGRESSION_READOUT": "nonnegative_and_capped"},
+    ).fit(X[:200], y[:200])
+    plain = TabPFNRegressor(**kwargs, inference_config=config).fit(X[:200], y[:200])
+
+    full = reg.predict(X[200:], output_type="full")
+    full_plain = plain.predict(X[200:], output_type="full")
+
+    def expected(output_type: str) -> typing.Any:
+        return regressor_module._logits_to_output(
+            output_type=output_type,
+            logits=full["logits"],
+            znorm_space_bardist=reg.znorm_space_bardist_,
+            y_mean=reg.y_train_mean_,
+            y_std=reg.y_train_std_,
+            quantiles=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            truncate_above=float(y[:200].max()),
+        )
+
+    for output_type in ("mean", "median", "mode"):
+        np.testing.assert_array_equal(full[output_type], expected(output_type))
+    np.testing.assert_array_equal(full["quantiles"], expected("quantiles"))
+    np.testing.assert_array_equal(reg.predict(X[200:]), expected("mean"))
+    assert (full["mean"] >= 0).all()
+    assert not np.allclose(full["mean"], full_plain["mean"])
+    # The returned distribution is the untruncated one.
+    torch.testing.assert_close(full["logits"], full_plain["logits"])
+
+
+@pytest.mark.parametrize("constant", [False, True])
+def test__fit__nonnegative_and_capped_with_negative_targets__raises(
+    constant: bool,
+) -> None:
+    X, y = _zero_inflated_regression_data()
+    y[0] = -1.0
+    if constant:
+        # A constant target skips the model, but not the check.
+        y[:] = -1.0
+    reg = TabPFNRegressor(
+        n_estimators=1,
+        device="cpu",
+        inference_config={"REGRESSION_READOUT": "nonnegative_and_capped"},
+    )
+
+    with pytest.raises(ValueError, match=r"nonnegative_and_capped.*nonnegative"):
+        reg.fit(X, y)
+
+
+def _nonnegative_and_capped_regressor(**kwargs: typing.Any) -> TabPFNRegressor:
+    return TabPFNRegressor(
+        n_estimators=1,
+        device="cpu",
+        inference_config={"REGRESSION_READOUT": "nonnegative_and_capped"},
+        **kwargs,
+    )
+
+
+def test__fit_with_differentiable_input__nonnegative_and_capped__raises() -> None:
+    """Only `fit` stores the largest training target that the readout needs."""
+    reg = _nonnegative_and_capped_regressor(differentiable_input=True)
+
+    with pytest.raises(NotImplementedError, match="nonnegative_and_capped"):
+        reg.fit_with_differentiable_input(torch.randn(20, 3), torch.rand(20))
+
+
+def test__fit_from_preprocessed__nonnegative_and_capped__raises() -> None:
+    reg = _nonnegative_and_capped_regressor()
+
+    with pytest.raises(NotImplementedError, match="nonnegative_and_capped"):
+        reg.fit_from_preprocessed(
+            [torch.zeros(20, 3)],
+            [torch.zeros(20)],
+            [[[]]],
+            [[]],
+            performance_options=typing.cast("typing.Any", None),
+            y_train_mean=0.0,
+            y_train_std=1.0,
+        )
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
@@ -1781,6 +2097,7 @@ def test__predict_batched__matches_per_dataset_dataframe(device: str) -> None:
         np.testing.assert_allclose(batched[i], ref.predict(X_tests[i]), atol=atol)
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__handles_constant_target_dataset() -> None:
     """A constant-target dataset is answered analytically and stitched back.
 
@@ -1927,6 +2244,7 @@ def test__predict_batched__shares_its_logit_reduction_with_predict() -> None:
     assert calls == [2, 2]
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__float64_inputs_match_per_dataset() -> None:
     """float64 *arrays* stay supported; only float64 precision is rejected.
 
@@ -1993,6 +2311,7 @@ def test__predict_batched__rejects_bad_arguments() -> None:
         reg.predict_batched([X], [y], [X[:3]], output_type="quantiles", quantiles=[1.5])
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__folds_estimators_one_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2049,6 +2368,7 @@ def test__predict_batched__folds_estimators_one_at_a_time(
     assert n_folded == 3 * len(X_list)
 
 
+@pytest.mark.cpu_only
 def test__predict_batched__does_not_mutate_estimator() -> None:
     """predict_batched runs on an internal clone, leaving self untouched."""
     data = [_mk_reg_dataset(s) for s in range(3)]
@@ -2123,8 +2443,17 @@ def test__compute_holdout_validation_data__returns_self_consistent_triples() -> 
     )
 
     assert len(folds) == 2
-    for logits, raw_space_bardist, y_holdout, log_weights in folds:
+    for (
+        logits,
+        raw_space_bardist,
+        y_holdout,
+        log_weights,
+        row_weights,
+        truncate_above,
+    ) in folds:
         assert log_weights is None
+        assert row_weights is None
+        assert truncate_above is None
         n_holdout = len(X) // 2
         assert logits.shape == (n_holdout, raw_space_bardist.num_bars)
         assert y_holdout.shape == (n_holdout,)
@@ -2200,6 +2529,598 @@ def _make_tuning_sized_regression_data(
     return sklearn.datasets.make_regression(
         n_samples=n_samples, n_features=4, noise=10.0, random_state=0
     )
+
+
+def _make_non_negative_tuning_sized_regression_data() -> tuple[np.ndarray, np.ndarray]:
+    X, y = _make_tuning_sized_regression_data()
+    return X, np.abs(y)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "inference_config",
+    [None, {"REGRESSION_Y_PREPROCESS_TRANSFORMS": ("log_quantile_gap",)}],
+)
+@pytest.mark.parametrize("calibrate_temperature", [False, True])
+@pytest.mark.parametrize("power", [1.0, 1.5])
+def test__fit__with_calibrate_mean__scales_the_mean_by_the_holdout_fit(
+    power: float, calibrate_temperature: bool, inference_config: dict | None
+) -> None:
+    X, y = _make_non_negative_tuning_sized_regression_data()
+    # One model for every regressor below: each dummy model has its own random weights.
+    kwargs = _tuning_regressor_kwargs(inference_config=inference_config)
+    tuning_config = {
+        "calibrate_mean": True,
+        "mean_calibration_power": power,
+        "calibrate_temperature": calibrate_temperature,
+        "tuning_holdout_frac": 0.5,
+        "tuning_n_folds": 2,
+    }
+    calibrated = TabPFNRegressor(tuning_config=tuning_config, **kwargs).fit(X, y)
+
+    # Rebuild the holdout means c* must be fitted on: one tuning regressor per
+    # split, predicting the mean of its own holdout rows with the calibrated
+    # temperature.
+    temperature = calibrated.ensemble_softmax_temperature_
+    y_holdout, mean_holdout = [], []
+    for train, holdout in get_tuning_split_indices(
+        X, y, holdout_frac=0.5, n_splits=2, random_state=0, task_type="regressor"
+    ):
+        fold_regressor = TabPFNRegressor(**kwargs).fit(X[train], y[train])
+        fold_regressor.ensemble_softmax_temperature_ = temperature
+        y_holdout.append(y[holdout])
+        mean_holdout.append(fold_regressor.predict(X[holdout]))
+    expected_scale = find_mean_calibration_scale(
+        y_true=np.concatenate(y_holdout),
+        mean=np.concatenate(mean_holdout),
+        power=power,
+    )
+    assert calibrated.mean_calibration_scale_ != 1.0
+    np.testing.assert_allclose(
+        calibrated.mean_calibration_scale_, expected_scale, rtol=1e-5
+    )
+
+    plain = TabPFNRegressor(**kwargs).fit(X, y)
+    plain.ensemble_softmax_temperature_ = temperature
+    X_test = X[:20]
+    scale = calibrated.mean_calibration_scale_
+    np.testing.assert_allclose(
+        calibrated.predict(X_test), scale * plain.predict(X_test), rtol=1e-6
+    )
+    main_calibrated = calibrated.predict(X_test, output_type="main")
+    main_plain = plain.predict(X_test, output_type="main")
+    np.testing.assert_allclose(
+        main_calibrated["mean"], scale * main_plain["mean"], rtol=1e-6
+    )
+    # Only the mean is rescaled.
+    np.testing.assert_array_equal(main_calibrated["median"], main_plain["median"])
+    np.testing.assert_array_equal(
+        calibrated.predict(X_test, output_type="quantiles", quantiles=[0.9])[0],
+        plain.predict(X_test, output_type="quantiles", quantiles=[0.9])[0],
+    )
+
+
+@pytest.mark.parametrize(
+    "tuning_config",
+    [
+        None,
+        {"calibrate_temperature": True, "tuning_holdout_frac": 0.5},
+    ],
+)
+def test__fit__without_calibrate_mean__leaves_the_mean_unchanged(
+    tuning_config: dict | None,
+) -> None:
+    X, y = _make_non_negative_tuning_sized_regression_data()
+    regressor = TabPFNRegressor(
+        tuning_config=tuning_config, **_tuning_regressor_kwargs()
+    ).fit(X, y)
+
+    assert regressor.mean_calibration_scale_ == 1.0
+    X_test = X[:20]
+    unscaled_mean = regressor_module._logits_to_output(
+        output_type="mean",
+        logits=regressor._compute_aggregated_logits(
+            ensure_compatible_predict_input_sklearn(X_test, regressor)
+        ),
+        znorm_space_bardist=regressor.znorm_space_bardist_,
+        y_mean=regressor.y_train_mean_,
+        y_std=regressor.y_train_std_,
+        quantiles=[],
+        truncate_above=None,
+    )
+    np.testing.assert_array_equal(regressor.predict(X_test), unscaled_mean)
+    np.testing.assert_array_equal(
+        regressor.predict(X_test, output_type="main")["mean"], unscaled_mean
+    )
+
+
+def test__fit__calibrate_mean_with_negative_targets__raises() -> None:
+    X, y = _make_tuning_sized_regression_data()
+    regressor = TabPFNRegressor(
+        tuning_config={"calibrate_mean": True}, **_tuning_regressor_kwargs()
+    )
+
+    with pytest.raises(ValueError, match="nonnegative targets"):
+        regressor.fit(X, y)
+
+
+def test__fit__mean_calibration_without_positive_holdout_targets__warns() -> None:
+    X, y = _make_non_negative_tuning_sized_regression_data()
+    splits = {"tuning_holdout_frac": 0.2, "tuning_n_folds": 1}
+    # Zero every target the one tuning fold holds out.
+    ((_, holdout),) = get_tuning_split_indices(
+        X, y, holdout_frac=0.2, n_splits=1, random_state=0, task_type="regressor"
+    )
+    y[holdout] = 0.0
+    regressor = TabPFNRegressor(
+        tuning_config={"calibrate_mean": True, **splits},
+        **_tuning_regressor_kwargs(),
+    )
+
+    with pytest.warns(UserWarning, match="positive target and a positive weight"):
+        regressor.fit(X, y)
+
+    assert regressor.mean_calibration_scale_ == 1.0
+
+
+def _zero_inflated_tuning_data() -> tuple[np.ndarray, np.ndarray]:
+    r = np.random.RandomState(0)
+    X = r.randn(MIN_NUM_SAMPLES_RECOMMENDED_FOR_TUNING + 100, 3)
+    y = np.where(X[:, 0] < 0.0, 0.0, np.exp(4.0 + X[:, 1] + 0.8 * r.randn(X.shape[0])))
+    return X, y
+
+
+def test__fit__with_mean_calibration_and_a_mean_readout__scales_the_readout() -> None:
+    X, y = _zero_inflated_tuning_data()
+    kwargs = _tuning_regressor_kwargs(
+        inference_config={
+            "REGRESSION_Y_PREPROCESS_TRANSFORMS": ("log_quantile_gap",),
+            "REGRESSION_READOUT": "nonnegative_and_capped",
+        }
+    )
+    splits = {"tuning_holdout_frac": 0.5, "tuning_n_folds": 2}
+    calibrated = TabPFNRegressor(
+        tuning_config={"calibrate_mean": True, **splits}, **kwargs
+    ).fit(X, y)
+
+    y_holdout, mean_holdout = [], []
+    for train, holdout in get_tuning_split_indices(
+        X, y, holdout_frac=0.5, n_splits=2, random_state=0, task_type="regressor"
+    ):
+        y_holdout.append(y[holdout])
+        mean_holdout.append(
+            TabPFNRegressor(**kwargs).fit(X[train], y[train]).predict(X[holdout])
+        )
+    expected_scale = find_mean_calibration_scale(
+        y_true=np.concatenate(y_holdout),
+        mean=np.concatenate(mean_holdout),
+        power=1.5,
+    )
+    np.testing.assert_allclose(
+        calibrated.mean_calibration_scale_, expected_scale, rtol=1e-6
+    )
+    plain = TabPFNRegressor(**kwargs).fit(X, y)
+    np.testing.assert_allclose(
+        calibrated.predict(X[:20]),
+        expected_scale * plain.predict(X[:20]),
+        rtol=1e-6,
+    )
+
+
+def _weighted_tuning_regressor_kwargs(
+    monkeypatch: pytest.MonkeyPatch, **overrides: Any
+) -> dict[str, Any]:
+    """`_tuning_regressor_kwargs` for a dummy model that takes and ignores row
+    weights, so `fit` accepts `sample_weight`.
+    """
+    kwargs = _tuning_regressor_kwargs(
+        inference_config={"SAMPLE_WEIGHT_MODE": "learned"}, **overrides
+    )
+    model_cls = type(kwargs["model_path"].model)
+    original_forward = model_cls.forward
+
+    def forward(
+        self: Any,
+        *args: Any,
+        row_weights_NB2: torch.Tensor | None = None,
+        sample_weight_mode: str | None = None,
+        **forward_kwargs: Any,
+    ) -> Any:
+        del row_weights_NB2, sample_weight_mode
+        return original_forward(self, *args, **forward_kwargs)
+
+    monkeypatch.setattr(model_cls, "forward", forward)
+    monkeypatch.setattr(
+        model_cls, "get_supported_sample_weight_modes", lambda _: ("learned",)
+    )
+    return kwargs
+
+
+def test__fit__mean_calibration_with_sample_weight__weights_the_holdout_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    X, rate = _zero_inflated_tuning_data()
+    exposure = np.random.RandomState(1).uniform(0.05, 2.0, len(rate))
+    kwargs = _weighted_tuning_regressor_kwargs(monkeypatch)
+    splits = {"tuning_holdout_frac": 0.5, "tuning_n_folds": 2}
+    calibrated = TabPFNRegressor(
+        tuning_config={"calibrate_mean": True, **splits}, **kwargs
+    ).fit(X, rate, sample_weight=exposure)
+
+    rate_holdout, mean_holdout, exposure_holdout = [], [], []
+    for train, holdout in get_tuning_split_indices(
+        X, rate, holdout_frac=0.5, n_splits=2, random_state=0, task_type="regressor"
+    ):
+        fold_regressor = TabPFNRegressor(**kwargs).fit(
+            X[train], rate[train], sample_weight=exposure[train]
+        )
+        rate_holdout.append(rate[holdout])
+        mean_holdout.append(fold_regressor.predict(X[holdout]))
+        exposure_holdout.append(exposure[holdout])
+    fold_scale = partial(
+        find_mean_calibration_scale,
+        y_true=np.concatenate(rate_holdout),
+        mean=np.concatenate(mean_holdout),
+        power=1.5,
+    )
+    expected_scale = fold_scale(sample_weight=np.concatenate(exposure_holdout))
+    assert expected_scale != pytest.approx(fold_scale(), rel=1e-3)
+    np.testing.assert_allclose(
+        calibrated.mean_calibration_scale_, expected_scale, rtol=1e-6
+    )
+
+
+def test__fit__mean_calibration_with_only_zero_weight_positive_holdout_rows__warns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    X, y = _zero_inflated_tuning_data()
+    ((_, holdout),) = get_tuning_split_indices(
+        X, y, holdout_frac=0.2, n_splits=1, random_state=0, task_type="regressor"
+    )
+    sample_weight = np.ones(len(y))
+    sample_weight[holdout[y[holdout] > 0]] = 0.0
+    regressor = TabPFNRegressor(
+        tuning_config={
+            "calibrate_mean": True,
+            "tuning_holdout_frac": 0.2,
+            "tuning_n_folds": 1,
+        },
+        **_weighted_tuning_regressor_kwargs(monkeypatch),
+    )
+
+    with pytest.warns(UserWarning, match="positive target and a positive weight"):
+        regressor.fit(X, y, sample_weight=sample_weight)
+
+    assert regressor.mean_calibration_scale_ == 1.0
+
+
+class _OtherArchitectureConfig(tabpfn_v2_5.TabPFNV2p5Config):
+    """Stands for an architecture outside `ARCHITECTURE_CONFIGS_UP_TO_V3_5`."""
+
+
+def _other_architecture_specs() -> ModelSpecs:
+    specs = _create_dummy_regressor_model_specs()
+    config = _OtherArchitectureConfig(**dataclasses.asdict(specs.architecture_config))
+    return dataclasses.replace(
+        specs,
+        model=tabpfn_v2_5.get_architecture(config=config),
+        architecture_config=config,
+    )
+
+
+def test__fit__zero_inflated_preset__sets_the_transform_and_readout_only() -> None:
+    X, y = _zero_inflated_tuning_data()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*zero-inflated targets.*")
+        regressor = TabPFNRegressor(
+            presets="zero_inflated",
+            **_tuning_regressor_kwargs(model_path=_other_architecture_specs()),
+        ).fit(X, y)
+
+    config = regressor.inference_config_
+    assert config.REGRESSION_Y_PREPROCESS_TRANSFORMS == ("log_fixed_atom",)
+    assert config.REGRESSION_READOUT == "nonnegative_and_capped"
+    # The preset does not calibrate, and the constructor arguments stay as passed.
+    assert regressor.mean_calibration_scale_ == 1.0
+    assert regressor.get_params()["inference_config"] is None
+    assert sklearn.base.clone(regressor).presets == "zero_inflated"
+
+
+def test__fit__zero_inflated_preset_on_a_model_up_to_3_5__sets_log_quantile_gap() -> (
+    None
+):
+    X, y = _zero_inflated_tuning_data()
+
+    regressor = TabPFNRegressor(
+        presets="zero_inflated", **_tuning_regressor_kwargs()
+    ).fit(X, y)
+
+    config = regressor.inference_config_
+    assert config.REGRESSION_Y_PREPROCESS_TRANSFORMS == ("log_quantile_gap",)
+    assert config.REGRESSION_READOUT == "nonnegative_and_capped"
+
+
+def _with_sign_flip_and_logit_averaging(specs: ModelSpecs) -> ModelSpecs:
+    return dataclasses.replace(
+        specs,
+        inference_config=dataclasses.replace(
+            specs.inference_config,
+            REGRESSION_TARGET_SIGN_FLIP=True,
+            AVERAGE_BEFORE_SOFTMAX=True,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "make_specs",
+    [_other_architecture_specs, _create_dummy_regressor_model_specs],
+    ids=["later_model", "model_up_to_3_5"],
+)
+@pytest.mark.parametrize(
+    ("kwargs", "expected_sign_flip", "expected_average_before_softmax"),
+    [
+        ({}, False, False),
+        ({"inference_config": {"REGRESSION_TARGET_SIGN_FLIP": True}}, True, False),
+        ({"inference_config": {"AVERAGE_BEFORE_SOFTMAX": True}}, False, True),
+        ({"average_before_softmax": True}, False, True),
+    ],
+)
+def test__fit__zero_inflated_preset__turns_off_a_stored_sign_flip_and_logit_averaging(
+    make_specs: Callable[[], ModelSpecs],
+    kwargs: dict[str, Any],
+    expected_sign_flip: bool,
+    expected_average_before_softmax: bool,
+) -> None:
+    """Unless the user names a value, in `inference_config` or by argument."""
+    X, y = _zero_inflated_tuning_data()
+    specs = _with_sign_flip_and_logit_averaging(make_specs())
+
+    regressor = TabPFNRegressor(
+        presets="zero_inflated", **_tuning_regressor_kwargs(model_path=specs, **kwargs)
+    ).fit(X, y)
+
+    config = regressor.inference_config_
+    assert config.REGRESSION_TARGET_SIGN_FLIP is expected_sign_flip
+    assert config.AVERAGE_BEFORE_SOFTMAX is expected_average_before_softmax
+    assert resolved_average_before_softmax(regressor) is expected_average_before_softmax
+
+
+def test__fit__zero_inflated_preset_with_calibrate_mean__calibrates_with_it() -> None:
+    X, y = _zero_inflated_tuning_data()
+    regressor = TabPFNRegressor(
+        presets="zero_inflated",
+        tuning_config={"calibrate_mean": True},
+        **_tuning_regressor_kwargs(model_path=_other_architecture_specs()),
+    ).fit(X, y)
+
+    assert regressor.mean_calibration_scale_ != 1.0
+    fold_regressor = regressor._get_tuning_regressor()
+    assert fold_regressor.presets == "zero_inflated"
+    assert fold_regressor.tuning_config is None
+
+
+def test__fit__presets__user_keys_win_and_conflicting_presets_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        regressor_module.REGRESSION_PRESETS,
+        "unfingerprinted",
+        {"FINGERPRINT_FEATURE": False},
+    )
+    monkeypatch.setitem(
+        regressor_module.REGRESSION_PRESETS,
+        "uncapped",
+        {"REGRESSION_READOUT": "default"},
+    )
+    X, y = _zero_inflated_tuning_data()
+    kwargs = _tuning_regressor_kwargs(model_path=_other_architecture_specs())
+
+    regressor = TabPFNRegressor(
+        presets=["zero_inflated", "unfingerprinted"],
+        inference_config={"FINGERPRINT_FEATURE": True},
+        **kwargs,
+    ).fit(X, y)
+
+    config = regressor.inference_config_
+    assert config.REGRESSION_Y_PREPROCESS_TRANSFORMS == ("log_fixed_atom",)
+    assert config.REGRESSION_READOUT == "nonnegative_and_capped"
+    assert config.FINGERPRINT_FEATURE is True
+
+    regressor = TabPFNRegressor(presets=["zero_inflated", "uncapped"], **kwargs)
+    with pytest.raises(ValueError, match="cannot be combined: they set REGRESSION_"):
+        regressor.fit(X, y)
+
+
+def test__fit__unknown_preset__raises() -> None:
+    X, y = _zero_inflated_tuning_data()
+    regressor = TabPFNRegressor(presets="zero", **_tuning_regressor_kwargs())
+
+    with pytest.raises(ValueError, match="Unknown preset 'zero'"):
+        regressor.fit(X, y)
+
+
+def test__fit__grouped_preset__appends_aggregates_and_pools_predictions() -> None:
+    """The preset composes with "zero_inflated" and switches on both group modes."""
+    rng = np.random.default_rng(0)
+    groups = np.repeat(np.arange(10), 4)
+    X = pd.DataFrame({"num": rng.normal(size=40), "g": groups})
+    y = (groups % 3).astype(float)
+
+    regressor = TabPFNRegressor(
+        presets=["zero_inflated", "grouped"],
+        group_col="g",
+        **_tuning_regressor_kwargs(model_path=_other_architecture_specs()),
+    ).fit(X, y)
+
+    config = regressor.inference_config_
+    assert config.APPEND_GROUP_AGGREGATES is True
+    assert config.POOL_GROUP_PREDICTIONS == "mean"
+    assert config.REGRESSION_READOUT == "nonnegative_and_capped"
+    assert "num_mean" in regressor.group_aggregator_.names_
+    assert regressor.group_aggregator_.pool_ is True
+
+
+def _zero_inflated_checkpoint_specs(transform: str) -> ModelSpecs:
+    """A checkpoint beyond TabPFN-3.5 that stores a zero-inflated
+    target transform and readout.
+    """
+    specs = _other_architecture_specs()
+    return dataclasses.replace(
+        specs,
+        inference_config=dataclasses.replace(
+            specs.inference_config,
+            REGRESSION_Y_PREPROCESS_TRANSFORMS=(transform,),
+            REGRESSION_READOUT="nonnegative_and_capped",
+        ),
+    )
+
+
+@pytest.mark.parametrize("presets", [None, "zero_inflated"])
+def test__fit__stored_fixed_atom__the_model_sees_every_zero_at_the_atom(
+    presets: str | None,
+) -> None:
+    """With the checkpoint's `log_fixed_atom`, every zero reaches the model at -4."""
+    X, y = _zero_inflated_tuning_data()
+    specs = _zero_inflated_checkpoint_specs("log_fixed_atom")
+    labels = []
+    forward = specs.model.forward
+
+    def recording_forward(x: Any, y: Any, **kwargs: Any) -> Any:
+        labels.append(y.detach().cpu().numpy().ravel())
+        return forward(x, y, **kwargs)
+
+    specs.model.forward = recording_forward  # type: ignore[method-assign]
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*zero-inflated targets.*")
+        regressor = TabPFNRegressor(
+            presets=presets, **_tuning_regressor_kwargs(model_path=specs)
+        ).fit(X, y)
+    regressor.predict(X[:10])
+
+    assert regressor.inference_config_.REGRESSION_Y_PREPROCESS_TRANSFORMS == (
+        "log_fixed_atom",
+    )
+    assert labels
+    np.testing.assert_array_equal(np.sort(labels[0])[: (y == 0).sum()], -4.0)
+    assert (labels[0] == -4.0).sum() == (y == 0).sum()
+
+
+def test__fit__zero_inflated_preset__replaces_a_stored_zero_inflated_transform() -> (
+    None
+):
+    X, y = _zero_inflated_tuning_data()
+    regressor = TabPFNRegressor(
+        presets="zero_inflated",
+        **_tuning_regressor_kwargs(
+            model_path=_zero_inflated_checkpoint_specs("log_quantile_gap")
+        ),
+    ).fit(X, y)
+
+    assert regressor.inference_config_.REGRESSION_Y_PREPROCESS_TRANSFORMS == (
+        "log_fixed_atom",
+    )
+
+    # An explicit choice wins over both.
+    regressor.set_params(
+        inference_config={"REGRESSION_Y_PREPROCESS_TRANSFORMS": ("log_quantile_gap",)}
+    ).fit(X, y)
+    assert regressor.inference_config_.REGRESSION_Y_PREPROCESS_TRANSFORMS == (
+        "log_quantile_gap",
+    )
+
+
+@pytest.mark.parametrize(
+    ("positives", "zero_share", "minimum", "zero_inflated_config", "warns"),
+    [
+        ("spread", 0.3, 0.0, False, True),
+        ("spread", 0.2, 0.0, False, False),
+        ("spread", 0.3, -1.0, False, False),
+        ("spread", 0.3, 0.0, True, False),
+        ("spread", 0.6, 0.0, False, False),  # 40 positives, fewer than 50
+        ("narrow", 0.3, 0.0, False, False),
+        ("counts", 0.3, 0.0, False, False),
+    ],
+)
+def test__fit__zero_inflated_target__suggests_a_zero_inflated_setup(
+    positives: str,
+    zero_share: float,
+    minimum: float,
+    zero_inflated_config: bool,
+    warns: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(regressor_module, "_zero_share_warning_issued", False)
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(100, 3))
+    y = {
+        # log10(q95 / q50) is about 1.1 for the spread positives, 0.1 for the
+        # narrow ones.
+        "spread": np.exp(rng.normal(0.0, 1.5, size=100)),
+        "narrow": rng.uniform(1.0, 1.5, size=100),
+        "counts": rng.choice([1.0, 2.0, 5.0, 20.0], size=100),
+    }[positives]
+    y[: int(zero_share * 100)] = 0.0
+    y[-1] = minimum if minimum < 0 else y[-1]
+    regressor = TabPFNRegressor(
+        inference_config=(
+            regressor_module.ZERO_INFLATED_INFERENCE_CONFIG_UP_TO_V3_5
+            if zero_inflated_config
+            else None
+        ),
+        **_tuning_regressor_kwargs(),
+    )
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        regressor.fit(X, y)
+
+    suggestions = [w for w in record if "zero-inflated targets" in str(w.message)]
+    assert len(suggestions) == int(warns)
+    # The warning points at the caller of `fit`.
+    assert all(w.filename == __file__ for w in suggestions)
+    assert all('presets="zero_inflated"' in str(w.message) for w in suggestions)
+
+
+def test__fit__zero_inflated_target__suggests_the_preset_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated fits, such as the tuning folds of `calibrate_mean`, warn once."""
+    monkeypatch.setattr(regressor_module, "_zero_share_warning_issued", False)
+    X, y = _zero_inflated_tuning_data()
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        regressor = TabPFNRegressor(
+            tuning_config={"calibrate_mean": True}, **_tuning_regressor_kwargs()
+        )
+        regressor.fit(X, y)
+        regressor.fit(X[:500], y[:500])
+
+    suggestions = [w for w in record if "zero-inflated targets" in str(w.message)]
+    assert len(suggestions) == 1
+
+
+def test__fit__tuning_folds__do_not_suggest_what_the_full_fit_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fold whose holdout rows hold the one negative target passes the check."""
+    monkeypatch.setattr(regressor_module, "_zero_share_warning_issued", False)
+    X, y = _zero_inflated_tuning_data()
+    y[0] = -1.0
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        TabPFNRegressor(
+            tuning_config={
+                "calibrate_temperature": True,
+                "tuning_holdout_frac": 0.5,
+                "tuning_n_folds": 2,
+            },
+            **_tuning_regressor_kwargs(),
+        ).fit(X, y)
+
+    suggestions = [w for w in record if "zero-inflated targets" in str(w.message)]
+    assert suggestions == []
 
 
 @pytest.mark.parametrize(
@@ -2411,6 +3332,9 @@ def test__eval_metric_and_tuning_config__round_trip_through_sklearn_clone(
         ("log", -1.0, "strictly positive"),
         ("1_plus_log", -1.0, "greater than -1"),
         ("1_plus_log", -2.0, "greater than -1"),
+        ("log_quantile_gap", -1.0, "nonnegative"),
+        ("log_fixed_atom", -1.0, "nonnegative"),
+        ("log1p_target", -1.0, "nonnegative"),
     ],
 )
 def test__fit__invalid_log_target__raises_clear_error(
@@ -2455,3 +3379,290 @@ def test__fit__exp_target__warns_only_for_float32_overflow(
         with warnings.catch_warnings():
             warnings.filterwarnings("error", message=".*exp.*", category=UserWarning)
             reg.fit(X, y)
+
+
+@pytest.fixture(scope="module")
+def multi_target_data() -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(40, 3)).astype(np.float32)
+    Y = np.stack([X[:, 0] + 0.1 * X[:, 1], 10.0 * X[:, 2] - 3.0], axis=1)
+    return X, Y
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "fit_mode", ["fit_preprocessors", "low_memory", "fit_with_cache"]
+)
+def test__fit_predict__2d_target__matches_one_regressor_per_column(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+    fit_mode: Literal["fit_preprocessors", "low_memory", "fit_with_cache"],
+) -> None:
+    X, Y = multi_target_data
+    params = {
+        "n_estimators": 2,
+        "device": "cpu",
+        "random_state": 0,
+        "fit_mode": fit_mode,
+    }
+    reg = TabPFNRegressor(**params).fit(X[:30], Y[:30])
+
+    pred = reg.predict(X[30:])
+
+    assert pred.shape == (10, 2)
+    assert reg.n_outputs_ == 2
+    for k in range(Y.shape[1]):
+        single = TabPFNRegressor(**params).fit(X[:30], Y[:30, k])
+        np.testing.assert_allclose(pred[:, k], single.predict(X[30:]), rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "fit_mode", ["fit_preprocessors", "low_memory", "fit_with_cache"]
+)
+def test__fit__2d_target__per_target_regressors_share_model_weights(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+    fit_mode: Literal["fit_preprocessors", "low_memory", "fit_with_cache"],
+) -> None:
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(
+        n_estimators=1, device="cpu", random_state=0, fit_mode=fit_mode
+    ).fit(X, Y)
+
+    first, second = reg.target_estimators_
+    assert reg.model_ is first.models_[0] is second.models_[0]
+    # The engines hold the copies of the model on each device, so they have to
+    # share those as well for several devices not to get a copy per target.
+    assert first.executor_.model_caches is second.executor_.model_caches
+
+
+def test__predict__2d_target__output_types_gain_a_target_axis(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+    reg.fit(X[:30], Y[:30])
+    levels = [0.1, 0.5, 0.9]
+
+    quantiles = reg.predict(X[30:], output_type="quantiles", quantiles=levels)
+    main = reg.predict(X[30:], output_type="main", quantiles=levels)
+
+    # One array per quantile, with one column per target.
+    assert [q.shape for q in quantiles] == [(10, 2)] * 3
+    second_target = reg.target_estimators_[1].predict(
+        X[30:], output_type="quantiles", quantiles=levels
+    )
+    np.testing.assert_array_equal(quantiles[0][:, 1], second_target[0])
+    assert main["mean"].shape == main["median"].shape == main["mode"].shape == (10, 2)
+    assert [q.shape for q in main["quantiles"]] == [(10, 2)] * 3
+
+
+def test__fit__1d_target_after_2d_target__returns_to_single_target(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+    reg.fit(X[:30], Y[:30])
+
+    reg.fit(X[:30], Y[:30, 0])
+
+    assert reg.target_estimators_ is None
+    assert reg.n_outputs_ == 1
+    assert reg.predict(X[30:]).shape == (10,)
+
+
+def test__fit__2d_target_after_1d_target__drops_the_single_target_state(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+    reg.fit(X[:30], Y[:30, 0])
+
+    reg.fit(X[:30], Y[:30])
+
+    # The single-target fit must not keep its engine and training data alive.
+    assert not hasattr(reg, "executor_")
+    assert not hasattr(reg, "raw_space_bardist_")
+    assert reg.n_outputs_ == 2
+    assert reg.predict(X[30:]).shape == (10, 2)
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "message"), [(np.nan, "NaN"), (np.inf, "infinity")]
+)
+def test__fit__2d_target_with_an_invalid_column__keeps_the_earlier_fit(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+    bad_value: float,
+    message: str,
+) -> None:
+    """A refit rejected for a later column must leave the earlier fit usable,
+    not a regressor stripped of its fitted state.
+    """
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+    reg.fit(X[:30], Y[:30])
+    before = reg.predict(X[30:])
+    Y_bad = Y.copy()
+    Y_bad[0, 1] = bad_value
+
+    with pytest.raises(TabPFNValidationError, match=message):
+        reg.fit(X, Y_bad)
+
+    np.testing.assert_array_equal(reg.predict(X[30:]), before)
+
+
+def test__fit__rejected_1d_refit_after_2d_target__keeps_the_earlier_fit(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+    reg.fit(X[:30], Y[:30])
+    before = reg.predict(X[30:])
+    y_bad = Y[:30, 0].copy()
+    y_bad[0] = np.nan
+
+    with pytest.raises(ValueError, match="NaN"):
+        reg.fit(X[:30], y_bad)
+
+    np.testing.assert_array_equal(reg.predict(X[30:]), before)
+
+
+def test__fit_with_differentiable_input__after_2d_target__replaces_the_earlier_fit(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    """A fit on several targets leaves no ensemble configs to reuse, and a rejected
+    differentiable fit must leave it usable.
+    """
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+    reg.fit(X[:30], Y[:30])
+    before = reg.predict(X[30:])
+    reg.set_params(differentiable_input=True)
+    X_train = torch.tensor(X[:30])
+
+    with pytest.raises(ValueError, match="Constant or near-constant"):
+        reg.fit_with_differentiable_input(X_train, torch.full((30,), 3.0))
+    np.testing.assert_array_equal(reg.predict(X[30:]), before)
+
+    reg.fit_with_differentiable_input(X_train, torch.tensor(Y[:30, 0]))
+    assert reg.target_estimators_ is None
+    reg.forward(torch.tensor(X[30:]), use_inference_mode=True)
+
+
+def test__fit__2d_target_inside_overwrite_fit_input__fits_every_target() -> None:
+    """Every target is fitted on the caller's `X`, so no target's fit may write into
+    it, even when the caller lets `fit` overwrite its input.
+    """
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(80, 4)).astype(np.float32)
+    X[:, 3] = rng.choice([10.0, 20.0, 35.0], size=80)
+    Y = np.stack([X[:, 0] + X[:, 3], 1000 * X[:, 1]], axis=1)
+    X_test = X[:10].copy()
+    params = {
+        "n_estimators": 1,
+        "device": "cpu",
+        "random_state": 0,
+        "categorical_features_indices": [3],
+    }
+    expected = TabPFNRegressor(**params).fit(X.copy(), Y).predict(X_test)
+
+    with overwrite_fit_input():
+        reg = TabPFNRegressor(**params).fit(X, Y)
+
+    np.testing.assert_allclose(reg.predict(X_test), expected, rtol=1e-6)
+
+
+def test__fit__2d_target_failing_in_a_later_target__leaves_no_partial_fit(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    """A later column that passes the check on all of `y` but fails in its own
+    fit must leave an earlier fit usable, and a fresh regressor unfitted.
+    """
+    X, Y = multi_target_data
+    Y = np.abs(Y) + 1.0
+    params = {
+        "n_estimators": 1,
+        "device": "cpu",
+        "random_state": 0,
+        "inference_config": {"REGRESSION_Y_PREPROCESS_TRANSFORMS": ("log",)},
+    }
+    Y_bad = Y.copy()
+    Y_bad[0, 1] = -1.0
+    reg = TabPFNRegressor(**params).fit(X[:30], Y[:30])
+    before = reg.predict(X[30:])
+
+    with pytest.raises(ValueError, match="strictly positive"):
+        reg.fit(X, Y_bad)
+
+    np.testing.assert_array_equal(reg.predict(X[30:]), before)
+    fresh = TabPFNRegressor(**params)
+    with pytest.raises(ValueError, match="strictly positive"):
+        fresh.fit(X, Y_bad)
+    with pytest.raises(NotFittedError):
+        fresh.predict(X)
+
+
+def test__to__2d_target__moves_the_regressor_and_its_per_target_regressors(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(n_estimators=1, device="auto", random_state=0).fit(X, Y)
+
+    reg.to("cpu")
+
+    assert reg.device == "cpu"
+    assert all(est.device == "cpu" for est in reg.target_estimators_)
+    assert reg.predict(X).shape == (40, 2)
+
+
+def test__unsupported_methods__2d_target__raise_not_implemented(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+    tmp_path: Path,
+) -> None:
+    X, Y = multi_target_data
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0).fit(X, Y)
+
+    with pytest.raises(NotImplementedError, match="target_estimators_"):
+        reg.get_embeddings(X)
+    with pytest.raises(NotImplementedError, match="target_estimators_"):
+        reg.forward(X)
+    with pytest.raises(NotImplementedError, match="target_estimators_"):
+        reg.predict(X, output_type="full")
+    differentiable = TabPFNRegressor(
+        n_estimators=1, device="cpu", differentiable_input=True
+    )
+    with pytest.raises(NotImplementedError, match="one target"):
+        differentiable.fit_with_differentiable_input(
+            torch.tensor(X), torch.tensor(Y, dtype=torch.float32)
+        )
+    with pytest.raises(NotImplementedError, match="one target per dataset"):
+        reg.predict_batched([X], [Y], [X])
+    # The per-target regressors hold the model in memory, which this format
+    # cannot store, so the message must not point to them.
+    with pytest.raises(NotImplementedError, match="Pickle"):
+        reg.save_fit_state(tmp_path / "multi.tabpfn_fit")
+
+
+def test__fit__2d_target__passes_the_row_weights_to_every_target(
+    multi_target_data: tuple[np.ndarray, np.ndarray],
+) -> None:
+    """`sample_weight` and `label_reliability` weigh rows, so every target's fit
+    must receive them, not only the first.
+    """
+    X, Y = multi_target_data
+    weights = np.linspace(0.5, 1.5, len(X))
+    reliability = np.linspace(0.2, 1.0, len(X))
+    reg = TabPFNRegressor(n_estimators=1, device="cpu", random_state=0)
+
+    # The default checkpoint takes no row weights, so skip that check and only
+    # record what each per-target fit receives.
+    with mock.patch.object(
+        TabPFNRegressor,
+        "_resolve_row_weights",
+        autospec=True,
+        return_value=(None, None),
+    ) as resolve:
+        reg.fit(X, Y, sample_weight=weights, label_reliability=reliability)
+
+    assert resolve.call_count == Y.shape[1]
+    for call in resolve.call_args_list:
+        np.testing.assert_array_equal(call.args[1], weights)
+        np.testing.assert_array_equal(call.args[2], reliability)
